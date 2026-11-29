@@ -481,3 +481,23 @@ is not the cause: the jobs run on Vertex, and their own done counts stayed near 
 **Retry (author, 2026-11-27):** round 3 in 21 jobs of 500 (`run --max-rounds 3 --chunk 500`,
 run by the author in a terminal). If it stalls as well, the fallback is online requests
 (twice the batch price, ~$0.0125 per task) before the price doubles on 2026-11-30.
+
+**What happened next (2026-11-28/29): the account was the cause.** Round 3 (21 jobs of 500 on
+the blog project) stalled too: 0 of 10,156 in 24 h. The contact project (`acervo-contact`,
+credit of £40.55; the author set a $50 stop) was tried instead: 8,000 tasks in 16 jobs of 500,
+all done in under 1.5 h, 7,976 answers, $49.06 (headroom $0.34 of a $49.40 lock that counts
+only that project and uncollected jobs). Same model and request format, so the blog project's
+Argon batch pool is the bottleneck; the reason is unknown. Also measured:
+
+- Blog, online Argon: 429 on 3 of 6 requests. Contact, online Argon: 24 of 24, ~5 per minute
+  with 4 workers. Flex PayGo (half price, synchronous) is not offered for Argon.
+- **Gemini 3.8 Flash on Flex** against Argon on 150 dev tasks Argon had answered, nDCG@5 on
+  silver: low thinking 0.790 (Argon 0.834, first stage 0.619; 80% of Argon's gain), $0.0022 per
+  task; medium thinking 0.799 (84%), $0.0061. Its order correlates 0.80 with Argon's and 0.42
+  with the first stage's. Gemini 3.1 Pro on Flex is worse (0.741 on 97 tasks) and dearer. The
+  gold comes from Argon's judge, so Argon is favoured and the gap is overstated. Whether
+  Flash's lists train as well is untested.
+
+Result: 8,551 of cand2's 10,731 tasks have an answer (all but 2,180 of the MS-LaTTE tasks).
+Next: those 2,180 on a third account (the author's) in batch (~$14), before 2026-11-30, or
+Flash on Flex (~$5).

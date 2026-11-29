@@ -54,6 +54,13 @@ EXTRA = ("g1", "g2", "g3", "g4", "g5", "g6")
 # (`lock` writes it once). `run` and `pilot` refuse unless .env's pin, --expect-project and
 # this file name the same project, and they never spend past its cap.
 LOCK_FILE = config.PRIVATE_DIR / "augment" / "cap-round6c.json"
+LEGACY_PROJECT = "acervo-514717"   # LOCK_FILE predates per-project locks
+
+
+def lock_file(project: str) -> Path:
+    """The project's lock. Later locks count only that project's own spend since the lock was
+    written, and submitted but uncollected jobs (headroom)."""
+    return LOCK_FILE if project == LEGACY_PROJECT else LOCK_FILE.parent / f"cap-{project}.json"
 
 
 def label_of(arm: str) -> str:
@@ -86,8 +93,9 @@ def golds_for(rows) -> dict:
 
 def cmd_lock(args) -> None:
     from tcr import gcp
-    if LOCK_FILE.exists():
-        sys.exit(f"{LOCK_FILE} exists: {LOCK_FILE.read_text().strip()}")
+    lock_p = lock_file(args.project)
+    if lock_p.exists():
+        sys.exit(f"{lock_p} exists: {lock_p.read_text().strip()}")
     pin = gcp.verify()
     if pin.project != args.project:
         sys.exit(f"refusing: .env pins project {pin.project}, not {args.project}")
@@ -95,23 +103,50 @@ def cmd_lock(args) -> None:
     spent = J.spent()
     lock = {"project": pin.project, "project_number": pin.number, "spent_at_start": round(spent, 2),
             "budget": args.budget, "cap": round(spent + args.budget, 2),
+            "per_project": args.project != LEGACY_PROJECT,
             "set": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    LOCK_FILE.write_text(json.dumps(lock, indent=1) + "\n")
-    print(f"lock -> {LOCK_FILE}: {lock}")
+    lock_p.parent.mkdir(parents=True, exist_ok=True)
+    lock_p.write_text(json.dumps(lock, indent=1) + "\n")
+    print(f"lock -> {lock_p}: {lock}")
+
+
+def project_spent(project: str, since: str) -> float:
+    """USD logged on one project since an ISO UTC time (the spend log's `ts`)."""
+    if not J.SPEND_LOG.exists():
+        return 0.0
+    recs = (json.loads(l) for l in J.SPEND_LOG.read_text().splitlines() if l.strip())
+    return sum(r["usd"] for r in recs if r.get("project") == project and r["ts"] >= since)
+
+
+def headroom(lock: dict, sb: "SetBatch" = None) -> float:
+    """USD this lock still allows. Jobs submitted but not yet collected count at their
+    estimate (+5%), so a new job can't push the total past the budget unseen."""
+    if not lock.get("per_project"):
+        return lock["cap"] - J.spent()
+    left = lock["budget"] - project_spent(lock["project"], lock["set"])
+    for n, r in (sb.meta.get("runs", {}) if sb else {}).items():
+        if not r.get("collected") and sb.run_obj(n).state().get("job"):
+            left -= 1.05 * r["estimate"]
+    return left
 
 
 def check_lock(args) -> float:
     """Stops unless the pin, --expect-project and the lock file agree; returns the cap
     (the smaller of --max-usd and the lock's) on the spend log's running total."""
     from tcr import gcp
-    if not LOCK_FILE.exists():
-        sys.exit(f"refusing: no {LOCK_FILE.name}; run `vlm_rerank.py lock` first")
-    lock = json.loads(LOCK_FILE.read_text())
+    lock_p = lock_file(args.expect_project)
+    if not lock_p.exists():
+        sys.exit(f"refusing: no {lock_p.name}; run `vlm_rerank.py lock` first")
+    lock = json.loads(lock_p.read_text())
     pin = gcp.verify()
     if not (pin.project == args.expect_project == lock["project"]) or pin.number != lock["project_number"]:
         sys.exit(f"refusing: .env pins {pin.project} ({pin.number}), --expect-project is "
                  f"{args.expect_project}, the lock names {lock['project']} ({lock['project_number']})")
+    if lock.get("per_project"):
+        args.lock = lock
+        print(f"lock ok: project {pin.project}; ${headroom(lock):.2f} of ${lock['budget']:.2f} left "
+              "before uncollected jobs", flush=True)
+        return None
     if args.max_usd is not None and args.max_usd > lock["cap"]:
         sys.exit(f"refusing: --max-usd {args.max_usd} is above the lock's cap ${lock['cap']:.2f}")
     cap = lock["cap"] if args.max_usd is None else args.max_usd
@@ -158,6 +193,9 @@ def cmd_pilot(args) -> None:
         todo = [r for r in rows if r["task_id"] not in done]
         if args.max_usd is not None and J.spent() + 0.02 * len(todo) > args.max_usd:
             sys.exit(f"refusing: spent ${J.spent():.2f} + ~${0.02 * len(todo):.2f} > --max-usd {args.max_usd}")
+        lock = getattr(args, "lock", None)
+        if lock and headroom(lock) < 0.02 * len(todo):
+            sys.exit(f"refusing: ~${0.02 * len(todo):.2f} needed, headroom ${headroom(lock):.2f}")
         print(f"{arm}: {len(todo)} requests", flush=True)
         with ThreadPoolExecutor(args.workers) as ex:
             futs = {ex.submit(ask_online, ctxs, r, arm): r for r in todo}
@@ -350,6 +388,7 @@ class SetBatch:
 
     def build_round(self, arm: str, limit: int = 0) -> list:
         rows = vlm.load_topk(self.name)
+        limit = limit or getattr(self, "limit", 0)
         if not rows:
             sys.exit(f"no top-K for {self.name}: run topk first")
         m = self.meta or {"set": self.name, "arm": arm, "round": 0, "attempts": {}, "runs": {}}
@@ -439,6 +478,7 @@ def cmd_prepare(args) -> None:
 def cmd_run(args) -> None:
     args.max_usd = check_lock(args)
     sb = SetBatch(args.set, args.max_rounds, args.chunk)
+    sb.limit = args.limit
     while True:
         open_runs = [n for n, r in sb.meta.get("runs", {}).items() if not r.get("collected")]
         if not open_runs:
@@ -451,9 +491,16 @@ def cmd_run(args) -> None:
             run = sb.run_obj(n)
             if not run.state().get("job"):
                 est = sb.meta["runs"][n]["estimate"]
+                lock = getattr(args, "lock", None)
+                if lock and headroom(lock, sb) < 1.05 * est:
+                    sys.exit(f"refusing: {n} needs ${1.05 * est:.2f}, headroom ${headroom(lock, sb):.2f} "
+                             f"of ${lock['budget']:.2f} (submitted jobs counted)")
                 if args.max_usd is not None and J.spent() + est > args.max_usd:
                     sys.exit(f"refusing: spent ${J.spent():.2f} + estimate ${est:.2f} > --max-usd {args.max_usd}")
                 run.submit(f"vlm-{args.set}-{n}")
+        if args.submit_only:
+            print(f"submitted {len(open_runs)} jobs, not waiting: `run` without --submit-only collects")
+            return
         for n in open_runs:
             sb.collect(n, sb.run_obj(n).wait(args.poll))
     n_ans = len(sb.answers())
@@ -481,9 +528,11 @@ def cmd_status(args) -> None:
     print(f"{args.set}: arm {m.get('arm')}, round {m.get('round')}, {len(sb.answers())} answers")
     for n, r in m.get("runs", {}).items():
         run = sb.run_obj(n)
-        st = vb.describe_job(run.job()) if run.state().get("job") else "not submitted"
-        print(f"  {n}: {r['tasks']} requests, estimate ${r['estimate']}, "
-              f"{'collected' if r.get('collected') else st}")
+        if r.get("collected"):
+            st = "collected"
+        else:
+            st = vb.describe_job(run.job()) if run.state().get("job") else "not submitted"
+        print(f"  {n}: {r['tasks']} requests, estimate ${r['estimate']}, {st}")
 
 
 def cmd_export(args) -> None:
@@ -662,6 +711,8 @@ def main() -> None:
             q.add_argument("--max-rounds", type=int, default=MAX_ROUNDS,
                            help="rounds before a task is given up (raise it to retry them)")
             q.add_argument("--chunk", type=int, default=CHUNK, help="requests per batch job")
+            q.add_argument("--limit", type=int, default=0, help="at most this many new tasks in a round")
+            q.add_argument("--submit-only", action="store_true", help="submit the round and stop")
     sub.add_parser("report")
     p = sub.add_parser("budget")
     p.add_argument("--cap", type=float, required=True)
