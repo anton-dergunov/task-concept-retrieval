@@ -522,6 +522,106 @@ def cmd_recollect(args) -> None:
     print(f"{args.set}: {len(sb.answers())} answers of {len(vlm.load_topk(args.set))} tasks")
 
 
+def ask_flex(client, model: str, ctxs, row: dict, arm: str, thinking: str = "low") -> dict:
+    """One answer through Flex PayGo (half price, synchronous; offered for 3.x Flash / Pro on
+    the global endpoint, not for Argon). 429 and 503 are retried with growing waits."""
+    import time
+    from google.genai import types
+    system, parts, numbered = vlm.request(ctxs, row, arm)
+    contents = [types.Part.from_text(text=p) if isinstance(p, str)
+                else types.Part.from_bytes(data=p[0], mime_type=p[1]) for p in parts]
+    cfg = types.GenerateContentConfig(
+        temperature=J.TEMPERATURE, system_instruction=system, response_mime_type="application/json",
+        response_json_schema=vlm.SCHEMA,
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel[thinking.upper()]),
+        media_resolution=types.MediaResolution["MEDIA_RESOLUTION_" + J.GEN["media_resolution"].upper()])
+    for k in range(5):
+        try:
+            resp = client.models.generate_content(model=model, contents=contents, config=cfg)
+            break
+        except Exception as e:  # noqa: BLE001
+            if getattr(e, "code", None) not in (429, 500, 503, 504) or k == 4:
+                raise
+            time.sleep(15 * (k + 1))
+    um = resp.usage_metadata
+    usage = {"prompt": um.prompt_token_count or 0, "output": um.candidates_token_count or 0,
+             "thoughts": um.thoughts_token_count or 0}
+    J.log_spend(model, usage, f"flex:vlm-{row['set']}:{row['task_id']}", batch=True)   # Flex = batch price
+    if "FLEX" not in str(um.traffic_type):
+        raise RuntimeError(f"not served by Flex: {um.traffic_type}")
+    a = vlm.parse(json.loads(resp.text), numbered, row["top"])
+    if a["missing"] > MAX_MISSING:
+        raise RuntimeError(f"{a['missing']} candidates missing")
+    return {**{k: row[k] for k in ("set", "dataset", "run", "task_id")}, "arm": arm,
+            "shown": [n for _, n in numbered], **a, "model": model, "usage": usage}
+
+
+def flex_client():
+    from google import genai
+    from google.genai import types
+    from tcr import gcp
+    pin = gcp.verify()
+    return genai.Client(vertexai=True, project=pin.project, credentials=pin.credentials, location="global",
+                        http_options=types.HttpOptions(timeout=1_200_000, headers={
+                            "X-Vertex-AI-LLM-Request-Type": "shared",
+                            "X-Vertex-AI-LLM-Shared-Request-Type": "flex"}))
+
+
+def cmd_flex(args) -> None:
+    """The tasks of a set still without an answer, through Flex with a cheaper model. Resumable:
+    answers are appended, and a rerun skips answered tasks. Refuses while a batch round is
+    uncollected (its answers would be paid for twice): `run` collects first."""
+    args.max_usd = check_lock(args)
+    sb = SetBatch(args.set)
+    open_runs = [n for n, r in sb.meta.get("runs", {}).items()
+                 if not r.get("collected") and sb.run_obj(n).state().get("job")]
+    if open_runs:
+        sys.exit(f"refusing: rounds {', '.join(open_runs)} are not collected yet; `run` them first")
+    ans = sb.answers()
+    todo = [r for t, r in vlm.load_topk(args.set).items() if t not in ans]
+    todo = todo[:args.limit] if args.limit else todo
+    est = 0.0023 * len(todo)
+    lock = getattr(args, "lock", None)
+    left = headroom(lock, sb) if lock else args.max_usd - J.spent()
+    print(f"{args.set}: {len(todo)} tasks with {args.model}, ~${est:.2f}; ${left:.2f} allowed", flush=True)
+    if est > left:
+        sys.exit("refusing: over the lock")
+    ctxs, client = vlm.Contexts(), flex_client()
+    n, bad = 0, 0
+    with ThreadPoolExecutor(args.workers) as ex, open(sb.answers_path, "a", encoding="utf-8") as f:
+        futs = {ex.submit(ask_flex, client, args.model, ctxs, r, sb.meta.get("arm", "img+desc")): r for r in todo}
+        for fu in as_completed(futs):
+            try:
+                f.write(json.dumps(fu.result(), ensure_ascii=False) + "\n")
+                f.flush()
+                n += 1
+            except Exception as e:  # noqa: BLE001
+                bad += 1
+                if bad <= 5 or bad % 100 == 0:
+                    print(f"  {futs[fu]['task_id']}: {str(e)[:120]}", flush=True)
+            if (n + bad) % 100 == 0:
+                print(f"  {n} answers, {bad} failed; total logged ${J.spent():.2f}", flush=True)
+    print(f"{args.set}: {n} new answers, {bad} failed (rerun to retry); {len(sb.answers())} of "
+          f"{len(vlm.load_topk(args.set))}; total logged ${J.spent():.2f}")
+
+
+def cmd_cancel(args) -> None:
+    """Cancel named uncollected runs (the finished rows are billed). Then `run` collects them;
+    a cancelled job may have written no output, so `cancel` only runs with nothing to lose."""
+    check_lock(args)
+    sb = SetBatch(args.set)
+    for n in args.runs.split(","):
+        r = sb.meta.get("runs", {}).get(n)
+        run = sb.run_obj(n)
+        if not r or r.get("collected") or not run.state().get("job"):
+            sys.exit(f"{n}: not an open run")
+        job = run.job()
+        print(f"{n}: {vb.describe_job(job)}")
+        if not vb.ended(job):
+            vb.client().batches.cancel(name=job.name)
+            print(f"{n}: cancel requested")
+
+
 def cmd_status(args) -> None:
     sb = SetBatch(args.set)
     m = sb.meta
@@ -713,13 +813,25 @@ def main() -> None:
             q.add_argument("--chunk", type=int, default=CHUNK, help="requests per batch job")
             q.add_argument("--limit", type=int, default=0, help="at most this many new tasks in a round")
             q.add_argument("--submit-only", action="store_true", help="submit the round and stop")
+    q = sub.add_parser("cancel")
+    q.add_argument("--set", required=True)
+    q.add_argument("--runs", required=True, help="comma-separated, e.g. r6-c1,r6-c2")
+    q.add_argument("--expect-project", required=True)
+    q.add_argument("--max-usd", type=float, default=None)
+    q = sub.add_parser("flex")
+    q.add_argument("--set", required=True)
+    q.add_argument("--model", default="gemini-3.8-flash")
+    q.add_argument("--expect-project", required=True)
+    q.add_argument("--max-usd", type=float, default=None)
+    q.add_argument("--limit", type=int, default=0)
+    q.add_argument("--workers", type=int, default=8)
     sub.add_parser("report")
     p = sub.add_parser("budget")
     p.add_argument("--cap", type=float, required=True)
     args = ap.parse_args()
     {"topk": cmd_topk, "pilot": cmd_pilot, "pilot-report": cmd_pilot_report,
      "pilot-summary": lambda a: summarize_pilot(list(vlm.ARMS)),
-     "lock": cmd_lock, "prepare": cmd_prepare, "run": cmd_run, "status": cmd_status, "recollect": cmd_recollect, "export": cmd_export,
+     "lock": cmd_lock, "prepare": cmd_prepare, "run": cmd_run, "status": cmd_status, "recollect": cmd_recollect, "flex": cmd_flex, "cancel": cmd_cancel, "export": cmd_export,
      "report": cmd_report, "budget": cmd_budget}[args.cmd](args)
 
 

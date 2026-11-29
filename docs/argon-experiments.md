@@ -484,8 +484,8 @@ run by the author in a terminal). If it stalls as well, the fallback is online r
 
 **What happened next (2026-11-28/29): the account was the cause.** Round 3 (21 jobs of 500 on
 the blog project) stalled too: 0 of 10,156 in 24 h. The contact project (`acervo-contact`,
-credit of £40.55; the author set a $50 stop) was tried instead: 8,000 tasks in 16 jobs of 500,
-all done in under 1.5 h, 7,976 answers, $49.06 (headroom $0.34 of a $49.40 lock that counts
+credit of £40.55; the author set a $50 stop) was tried instead: 7,500 tasks in 15 jobs of 500,
+done in under 1.5 h, then one more job of 500 in under 20 min: 7,976 answers, $49.06 (headroom $0.34 of a $49.40 lock that counts
 only that project and uncollected jobs). Same model and request format, so the blog project's
 Argon batch pool is the bottleneck; the reason is unknown. Also measured:
 
@@ -499,5 +499,5 @@ Argon batch pool is the bottleneck; the reason is unknown. Also measured:
   Flash's lists train as well is untested.
 
 Result: 8,551 of cand2's 10,731 tasks have an answer (all but 2,180 of the MS-LaTTE tasks).
-Next: those 2,180 on a third account (the author's) in batch (~$14), before 2026-11-30, or
-Flash on Flex (~$5).
+Next: those 2,180 were submitted to a third account (digest) on 2026-11-29 and stalled at 760;
+the rest goes to Flash on Flex (docs/cand2-handoff.md).
