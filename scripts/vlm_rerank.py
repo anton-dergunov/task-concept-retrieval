@@ -587,6 +587,8 @@ def cmd_flex(args) -> None:
     if est > left:
         sys.exit("refusing: over the lock")
     ctxs, client = vlm.Contexts(), flex_client()
+    for r in todo:   # build each context once, before the threads: it embeds the eval titles (MPS), which crashes when workers race on it
+        ctxs.get(r)
     n, bad = 0, 0
     with ThreadPoolExecutor(args.workers) as ex, open(sb.answers_path, "a", encoding="utf-8") as f:
         futs = {ex.submit(ask_flex, client, args.model, ctxs, r, sb.meta.get("arm", "img+desc")): r for r in todo}

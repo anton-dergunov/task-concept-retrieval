@@ -9,7 +9,8 @@ Written 2026-11-29 02:25; the 02:23 check still showed 760 of 2,180. Continue in
 - **Round 6 (digest account, project acervo-514323), submitted 2026-11-29 01:36:** 5 jobs, r6-c0…c4. At 02:16 they had 760 of 2,180 done (c0 476/500, c3 201/500, c4 83/180; c1 and c2 at 0) and had not moved for 20 min. Online Argon on digest: 429 on 12 of 12. It may stall like the blog project's rounds did. Vertex ends each job at its 24 h limit (about 01:36 on 30 Nov); finished rows are kept and billed, unfinished ones are not.
 - **Check of 2026-11-29 14:35: still 760** (12 h without a change), no output file in the bucket yet, and a six-request online Argon ping on digest returned 429 on all six. The other 1,420 tasks have no answer anywhere. Online Argon for them would cost about $17.44 ($0.0123 per task, measured on the 8,551 answers), which together with the 760 ($4.67) is over the $20 digest lock.
 - **Not monitored overnight.** Nothing needs to run on the Mac.
-- `.env` is **pinned to digest** (the author's instruction, 2026-11-29). Restore to blog after collecting (step 4). Do not run other Vertex work in this repo until then.
+- **Update 2026-11-30:** round 6 was collected (9,307 Argon answers; 1,424 MS-LaTTE tasks left). The blog project then had a problem, so the author pinned `.env` to the **public** profile (`acervo-public`, project `valid-octagon-514423-n9`) with a **$10 hard stop** (lock `data/private/augment/cap-valid-octagon-514423-n9.json`, counting only that project's spend) for the Flash Flex run of step 5. `.env` stays on public until that run is done; after it, ask the author which account to pin (blog is not to be assumed). The first Flex smoke test on blog produced nothing in 6 min and was killed.
+- `.env` was pinned to digest from 2026-11-29 until this update.
 - Locks: `data/private/augment/cap-*.json` (per project): digest $20, contact $49.40 (spent $49.06), blog's old lock leaves about $44.80 on the whole spend log.
 
 ## Why digest is used
@@ -41,9 +42,9 @@ Contact finished 7,500 tasks in under 1.5 h and 500 more in under 20 min; blog s
 
    `--max-rounds 6` with round 6 already built submits nothing new. If jobs fail or finish with nothing, their answers are collected as far as they exist.
 
-4. **Put `.env` back to blog** (only these four lines; the author's pin, see the memory note): `VERTEX_ACCOUNT` (the blog address), `VERTEX_PROJECT=acervo-514717`, `GOOGLE_APPLICATION_CREDENTIALS=/Users/anton/.gcloud-adc/blog.json`, `CLOUDSDK_ACTIVE_CONFIG_NAME=acervo-blog`. Check with `scripts/gcp_check.py`.
+4. **(Done 2026-11-30, but to `public`, not blog: see the update above.) Put `.env` back to blog** (only these four lines; the author's pin, see the memory note): `VERTEX_ACCOUNT` (the blog address), `VERTEX_PROJECT=acervo-514717`, `GOOGLE_APPLICATION_CREDENTIALS=/Users/anton/.gcloud-adc/blog.json`, `CLOUDSDK_ACTIVE_CONFIG_NAME=acervo-blog`. Check with `scripts/gcp_check.py`.
 
-5. **The rest with Gemini 3.8 Flash on Flex** (half price, synchronous; ~$0.0023 per task, so ~$3–5 for 1,400–2,180, about an hour with 8 workers). It refuses while a round is uncollected, records the model per answer, is resumable (rerun the same command), and refuses past the lock:
+5. **The rest with Gemini 3.8 Flash on Flex** (run 2026-11-30 on the public project with `--expect-project valid-octagon-514423-n9 --workers 8`; `cmd_flex` now builds each context on the main thread first, because the lazy build embeds the eval titles on MPS and crashed with several workers; half price, synchronous; ~$0.0023 per task, so ~$3–5 for 1,400–2,180, about an hour with 8 workers). It refuses while a round is uncollected, records the model per answer, is resumable (rerun the same command), and refuses past the lock:
 
    ```bash
    caffeinate -i .venv/bin/python scripts/vlm_rerank.py flex --set cand2 --expect-project acervo-514717 2>&1 | tee -a data/private/vlm/cand2-run.log
