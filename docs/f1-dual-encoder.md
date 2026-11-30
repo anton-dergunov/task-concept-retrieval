@@ -880,3 +880,27 @@ g1–g6, title / parent view (`silver_paired.py`); held-out nDCG@5 at the end of
   results/contrast/2026-11-27.md). Batch 1's and 2's generated text stops here.
 - Next (session B, f1-kaggle-run.md): -vkd on the big model, on the small model's
   candidate recipe (kd-final), and at weight 0.25.
+
+### Session B: kd-final with the listwise term, weight 0.25 (ran 2026-11-27/28; silver 2026-11-30)
+
+[results/silver/2026-11-30.md](../results/silver/2026-11-30.md); paired ΔnDCG@5 on judge +
+g1–g6, title / parent view. The big run paused at step 2,711 of 3,208.
+
+| comparison | title | parent | nDCG@5 (plain, parent) | held-out |
+|---|---:|---:|---:|---:|
+| F1@all-kd-final-vkd vs F1@all-kd-final | +0.016 | **+0.020** | 0.515 (0.497) | 0.573 (0.561) |
+| F1@all-kd-final-vkd vs F1@all-lr-para-all3k-vkd | +0.017 | +0.014 | | |
+| F1@all-lr-para-all3k-vkd-w25 vs -vkd (weight 0.5) | +0.003 | +0.001 | 0.504 (0.504) | 0.563 (0.559) |
+| F1@all-large-para-all3k vs F1@all-kd-final-vkd | +0.034 | +0.030 | 0.536 (0.515) | 0.592 (0.573) |
+
+- **The listwise term adds to distillation:** +0.020 over kd-final (+0.017 on judge-only
+  gold), as much as it added to the plain recipe (+0.021). F1@all-kd-final-vkd is the small
+  model's candidate (export only when asked).
+- **The listwise weight does not matter between 0.25 and 0.5** (a tie, and 1.0 lost), so 0.5 stays.
+- **A flaw of F1@all-kd-final-vkd:** the 3,000 candidate rows were in the run twice per
+  epoch, as distillation rows and as listwise rows. Fixed on 2026-11-30 (train_f1.py); a run
+  after it differs from this one in that too, so F1@all-kd-final-vkd2 alone cannot say what
+  more lists add. F1@all-lr-para-all3k-vkd2 is the clean test (4k → 13.3k lists).
+- **The big run is ahead of its control before the end:** val nDCG@5 0.6042 at step 2,711,
+  against 0.5918 at the end of F1@all-large-para-all3k. Silver follows the resume.
+- Next: round 6c (f1-kaggle-run.md "Round 6c"): the cand2 lists.

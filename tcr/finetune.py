@@ -62,7 +62,7 @@ ADV_RUNS = {
 ADV_SOURCE = {"personal_synth_pool": "adv-synth", "train_mslatte": "adv-mslatte"}
 # Round 6's VLM labels (scripts/vlm_rerank.py, argon-experiments.md #5): Argon's ranking and
 # 0-3 grades of the big model's top 20 for 1,000 judged training tasks ("train") and 3,000
-# unlabelled candidates ("cand", which are distill-* rows). f1_data.py writes them as
+# unlabelled candidates ("cand", and "cand2" from the last batch; distill-* rows). f1_data.py writes them as
 # vlm.jsonl beside queries.jsonl, keyed by task_id, so queries.jsonl keeps its rows.
 VLM_LABELS = {s: config.PRIVATE_DIR / "vlm" / "labels" / f"{s}.jsonl" for s in ("train", "cand", "cand2")}
 # Translations of the pools into more languages (augment_pools.py translate), used only by

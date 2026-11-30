@@ -1,4 +1,4 @@
-# Running F1 on Kaggle (hand-off): round 6b next
+# Running F1 on Kaggle (hand-off): round 6c next
 
 For the author, and for a fresh Claude Code session that continues afterwards. The design
 is in [f1-dual-encoder.md](f1-dual-encoder.md) (§11 for round 3), the plan in
@@ -6,7 +6,7 @@ is in [f1-dual-encoder.md](f1-dual-encoder.md) (§11 for round 3), the plan in
 headless for up to 12 hours on two T4 GPUs; data building, import and scoring stay on the
 Mac (CLAUDE.md "Compute"). Round 2's guide is this file's git history (2026-11-16).
 
-**State (2026-11-27):** round 6b session A scored; session B ready ([below](#round-6b-prepared-2026-11-23-new-build-two-accounts), "Session B"). **(2026-11-23):** round 6a done and imported (its e5-large run resumed and finished); round 6b ready ([below](#round-6b-prepared-2026-11-23-new-build-two-accounts)). Earlier: round 6a ready (2026-11-22). Round 5's history: **(2026-11-21, evening)** round 5's first session (an editor session) ran out of
+**State (2026-11-30):** session B's small runs scored, its big run paused at step 2,711 of 3,208; round 6c (sessions C and D, [below](#round-6c-prepared-2026-11-30-account-2-only)) ready. **(2026-11-27):** round 6b session A scored; session B ready ([below](#round-6b-prepared-2026-11-23-new-build-two-accounts), "Session B"). **(2026-11-23):** round 6a done and imported (its e5-large run resumed and finished); round 6b ready ([below](#round-6b-prepared-2026-11-23-new-build-two-accounts)). Earlier: round 6a ready (2026-11-22). Round 5's history: **(2026-11-21, evening)** round 5's first session (an editor session) ran out of
 disk at 17:21: GPU 0 finished `--score`, rand1k, act1k, 1k-rand and 1k-act, then
 `F1@all-large-all3k` (GPU 1) and `F1@all-lr-all3k` (GPU 0) died writing checkpoints. Those
 four runs and `runs/teacher` were packaged by hand, imported and scored (f1-dual-encoder.md
@@ -235,6 +235,137 @@ nice .venv/bin/python scripts/silver_paired.py F1@all-kd-final-vkd:F1@all-kd-fin
 # after the resume:
 nice .venv/bin/python scripts/silver_eval.py --methods F1@all-large-para-all3k-vkd --versions v2
 nice .venv/bin/python scripts/silver_paired.py F1@all-large-para-all3k-vkd:F1@all-large-para-all3k --extra-grades g1,g2,g3,g4,g5,g6
+```
+
+## Round 6c (prepared 2026-11-30; account 2 only)
+
+**What it answers:** does the VLM's order help the big model (the paused run of session B),
+do 13.3k Argon lists beat 4k, and are Flash's lists as good as Argon's? Sessions C and D use
+~14 h of account 2's 30 h; account 1 is not needed (the paused run's `last/state.pt` is in
+session B's output, which is on account 2). The rest of the week is for the reranker
+([reranker-plan.md](reranker-plan.md)).
+
+**Data:** upload `data/private/f1/f1_data.tar.gz` (114.7 MB) as a **new version** of account
+2's dataset. Same queries.jsonl (sha1 b8972e48b1f6, so the resume and the shipped teacher
+scores stay valid), new vlm.jsonl and train_f1.py. vlm.jsonl: 999 `train` + 3,000 `cand`
+(session B's 3,999, byte for byte and first), 9,307 `cand2` (Argon) and 1,424 `cand2f`
+(Flash's answers to cand2; kept apart). The paused run's epoch rows are identical under the
+new script and data (checked by hash on the Mac). Session B's tarball is
+`f1_data.round6b-B.tar.gz`.
+
+**Argon only in the full-size runs.** The listwise term uses the order and the count of
+grades >= 2, clipped to 5; 87% of Argon's and 89% of Flash's MS-LaTTE lists reach the clip,
+so Flash's more generous grades (58% of icons at 2-3, Argon 45%) matter little there. They
+would matter as labels: `--vlm-rows` is calibrated on Argon, so never give it cand2f.
+
+### Session C (~11.5 h)
+
+Inputs: the new data version + **session B's version output** (Add Input → Notebook Output).
+
+| GPU | queue | estimate |
+|---|---|---|
+| 0 | `F1@all-large-para-all3k-vkd2` (13.3k lists, 875 steps/epoch, 3,500 steps, ~13.3 s each), pauses at 660 min with ~525 steps left | 660 min |
+| 1 | resume `F1@all-large-para-all3k-vkd` (497 steps, ~110 min), then `F1@all-kd-final-vkd2` (~3.7 h) and `F1@all-lr-para-all3k-vkd2` (~3.9 h) | ~9.8 h |
+
+Cell 1 is round 6b's (above) with these lines at its end, before `nvidia-smi`:
+
+```python
+import json
+from collections import Counter
+sets = Counter(json.loads(l)["set"] for l in open(DATA_DIR / "vlm.jsonl"))
+print("VLM lists:", dict(sets))
+assert sets["cand2"] == 9307 and sets["cand2f"] == 1424, "not round 6c's version: update the dataset"
+T2 = DATA_DIR / "teacher" / "F1-all-large-all3k.npz"
+assert str(np.load(T2)["queries_sha1"]) == sha, "F1-all-large-all3k scores do not match queries.jsonl"
+```
+
+```python
+# 2. The paused run's state from session B's output (nothing else is needed: the teacher
+#    scores ship with the data)
+import shutil
+RESUME = ["F1-all-large-para-all3k-vkd"]
+RUNS.mkdir(parents=True, exist_ok=True)
+for name in RESUME:
+    src = [p.parent.parent for p in INPUT_ROOT.rglob("state.pt") if p.parent.parent.name == name]
+    assert len(src) == 1, f"expected one {name}/last/state.pt in the inputs, found {src}"
+    shutil.copytree(src[0], RUNS / name)
+    print("copied", name, "from", src[0])
+OLD = {p.parent.name for p in RUNS.glob("*/done.json")}
+assert not OLD, OLD
+free = shutil.disk_usage(WORK).free / 1e9
+print(f"/kaggle/working free: {free:.1f} GB")
+assert free >= 10, "the session needs ~7 GB more beside the copied state"
+```
+
+```python
+# 3. Two queues: the big model with all Argon lists; session B's resume, then two small arms
+import os, subprocess, time
+
+def launch(gpu, cmd, log):
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)}
+    return subprocess.Popen(cmd, shell=True, env=env, stdout=open(WORK / log, "w"),
+                            stderr=subprocess.STDOUT)
+
+train = f"python {TRAIN_SCRIPT} --data {DATA_DIR} --out {RUNS}"
+jobs = [
+    launch(0, f"{train} --run F1@all-large-para-all3k-vkd2 --max-minutes 660 --state-at pause", "gpu0.log"),
+    launch(1, f"{train} --run F1@all-large-para-all3k-vkd --max-minutes 200 --state-at pause; "
+              f"{train} --run F1@all-kd-final-vkd2,F1@all-lr-para-all3k-vkd2 --max-minutes 300", "gpu1.log"),
+]
+while any(j.poll() is None for j in jobs):      # progress in the notebook log every 10 min
+    time.sleep(600)
+    for log in ("gpu0.log", "gpu1.log"):
+        if (WORK / log).exists():
+            lines = [l for l in (WORK / log).read_text().splitlines() if "warn" not in l.lower()]
+            print(log, *lines[-2:], sep="\n  ", flush=True)
+print("exit codes:", [j.returncode for j in jobs])
+```
+
+Cell 4 as in §3 (it packages the runs with a done.json, not the paused one). `--state-at
+pause` keeps both big runs' resume states off the disk while they train: a state written at
+every evaluation (6.6 GB, twice during the write) would not fit beside the other run. The
+price is that a crash of GPU 0 loses that run. `--max-minutes 300` on the small arms is
+per run and above their estimates, so it only acts if they are slower.
+
+After ~5 min check: gpu1.log has `resumed at step 2711` and `5976 rows with a VLM list`,
+gpu0.log `15283 rows with a VLM list` and `step 20/3500`. **Save Version → Save & Run All
+(Commit)** as always.
+
+### Session D (~2.5 h), after C
+
+Inputs: the same data version + **session C's version output**.
+
+| GPU | queue | estimate |
+|---|---|---|
+| 0 | resume `F1@all-large-para-all3k-vkd2` (~525 steps) | ~2 h |
+| 1 | the Flash A/B at F1@1k's size: `F1@1k-kd-argon`, `F1@1k-kd-flash` and their `-s1` seeds (1,000 judged EN tasks + the listwise term on 1,424 MS-LaTTE lists by the one model or the other) | ~1.7 h |
+
+Cell 1 is session C's. Cell 2 is session C's with `RESUME = ["F1-all-large-para-all3k-vkd2"]`
+(its OLD assert holds: only that directory is copied). Cell 3's jobs:
+
+```python
+jobs = [
+    launch(0, f"{train} --run F1@all-large-para-all3k-vkd2 --max-minutes 200 --state-at pause", "gpu0.log"),
+    launch(1, f"{train} --run F1@1k-kd-argon,F1@1k-kd-flash,F1@1k-kd-argon-s1,F1@1k-kd-flash-s1", "gpu1.log"),
+]
+```
+
+### After each, on the Mac
+
+Session C: the two small arms and the resumed big run.
+
+```bash
+.venv/bin/python scripts/f1_data.py import ~/Downloads/f1_runs.tar.zst
+nice -n 15 .venv/bin/python scripts/silver_eval.py --methods F1@all-large-para-all3k-vkd,F1@all-kd-final-vkd2,F1@all-lr-para-all3k-vkd2 --versions v2
+nice -n 15 .venv/bin/python scripts/silver_paired.py F1@all-large-para-all3k-vkd:F1@all-large-para-all3k F1@all-kd-final-vkd2:F1@all-kd-final-vkd F1@all-kd-final-vkd2:F1@all-kd-final F1@all-lr-para-all3k-vkd2:F1@all-lr-para-all3k-vkd F1@all-lr-para-all3k-vkd2:F1@all-lr-para-all3k --extra-grades g1,g2,g3,g4,g5,g6
+```
+
+Session D:
+
+```bash
+.venv/bin/python scripts/f1_data.py import ~/Downloads/f1_runs.tar.zst
+nice -n 15 .venv/bin/python scripts/silver_eval.py --methods F1@all-large-para-all3k-vkd2,F1@1k-kd-argon,F1@1k-kd-flash,F1@1k-kd-argon-s1,F1@1k-kd-flash-s1 --versions v2
+nice -n 15 .venv/bin/python scripts/silver_paired.py F1@all-large-para-all3k-vkd2:F1@all-large-para-all3k-vkd F1@all-large-para-all3k-vkd2:F1@all-large-para-all3k F1@1k-kd-flash:F1@1k-kd-argon F1@1k-kd-flash-s1:F1@1k-kd-argon-s1 F1@1k-kd-argon:F1@1k-vj F1@1k-kd-flash:F1@1k-vj --extra-grades g1,g2,g3,g4,g5,g6
 ```
 
 ## Round 6a (prepared 2026-11-22; round 5's data, repacked)

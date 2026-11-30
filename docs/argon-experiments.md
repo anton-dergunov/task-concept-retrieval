@@ -500,4 +500,8 @@ Argon batch pool is the bottleneck; the reason is unknown. Also measured:
 
 Result: 8,551 of cand2's 10,731 tasks have an answer (all but 2,180 of the MS-LaTTE tasks).
 Next: those 2,180 were submitted to a third account (digest) on 2026-11-29 and stalled at 760;
-the rest goes to Flash on Flex (docs/cand2-handoff.md).
+the rest went to Flash on Flex (docs/cand2-handoff.md).
+**Final (2026-11-30): 10,731 of 10,731** (9,307 Argon, 1,424 Flash, all MS-LaTTE). Flash's
+grades are more generous than Argon's on MS-LaTTE (58% of icons at 2-3 against 45%), but the
+count that sets ListMLE's depth saturates at 5 for 87-89% of both, so its order can be used
+while its grades should not. Used in round 6c (f1-kaggle-run.md).

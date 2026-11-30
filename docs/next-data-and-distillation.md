@@ -380,6 +380,10 @@ well as the judge's and -vc gains on top. The author's console showed ~$54 of cr
 `cand2`, 10,731 tasks, ~$67 with a $100 cap, on the blog account (argon-experiments.md
 "Batch 3"). The last Argon data before the price change.
 
+**Kaggle round 6c (2026-11-30; f1-kaggle-run.md "Round 6c"):** cand2's 9,307 Argon lists in
+the big and the small model's recipes (13.3k lists in all), session B's paused big run, and
+Argon against Flash lists at the 1k size. Account 2, ~14 h.
+
 **After round 6: a second stage** that reorders the big model's top 10 (a cross-encoder or
 late interaction): [reranker-plan.md](reranker-plan.md).
 

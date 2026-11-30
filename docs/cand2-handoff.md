@@ -1,5 +1,11 @@
 # Hand-off: finish cand2 (the last VLM batch)
 
+**Closed 2026-11-30:** all 10,731 tasks are answered (9,307 Argon, 1,424 Flash, 0 failed;
+the Flash run logged about $3.20 of its $10 stop), exported to `data/private/vlm/labels/cand2.jsonl`
+and repacked into the F1 data, with Flash's lists in their own set `cand2f`. Continue with
+f1-kaggle-run.md "Round 6c". `.env` is pinned to digest (its credit is shared with other
+projects; ask before any spend). The rest of this file is the record.
+
 Written 2026-11-29 02:25; the 02:23 check still showed 760 of 2,180. Continue in a new session by reading this file. Background: argon-experiments.md "Batch 3" (and its last paragraphs), f1-kaggle-run.md "Session B".
 
 ## State

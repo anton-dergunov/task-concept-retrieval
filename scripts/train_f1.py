@@ -43,7 +43,9 @@ Adversarial tasks (round 6, --adv): tasks written from the big model's errors, j
 Argon, with their translations and rewrites (rewrites follow --para).
 
 VLM labels (round 6, vlm.jsonl): Argon's ranking and 0-3 grades of the big model's top 20,
-for judged training tasks ("train") and unlabelled candidates ("cand"). --vlm-rows makes a
+for judged training tasks ("train") and unlabelled candidates ("cand", and "cand2" from the
+last batch; "cand2f" is the part of cand2 that Gemini Flash answered, kept apart because its
+grades are more generous, so it must not go through --vlm-rows). --vlm-rows makes a
 set's tasks graded rows with the VLM's grades, calibrated on the tasks that have both
 labels (3 and 2 kept, 1 masked, 0 a hard negative); --vlm-only trains on one set alone
 (--vlm-n tasks); --vlm-weight adds a listwise term (top-k ListMLE, Plackett-Luce) that
@@ -91,6 +93,8 @@ _CTRL6 = {"pool_tasks": None, "holdout": True, "lr": 5e-5, "epochs": 10, "teache
           "kd_weight": 0.0, "para": "graded", "sel": {"active": None, "random": None}}
 _AB = {"pool_tasks": None, "holdout": True, "vlm_only": "train", "train_langs": ["en"],
        "sel": {"active": None, "random": None}}
+# Round 6c's list A/B: the same number of MS-LaTTE lists from Argon (cand2) or Flash (cand2f)
+_LISTS = {"vlm_kd_src": ["distill-mslatte"], "vlm_kd_n": 1424, "vlm_weight": 0.5}
 PLANS = {
     "round1": {
         "F1": {"pool_tasks": None, "holdout": False},
@@ -247,6 +251,29 @@ PLANS = {
                                 "vlm_kd": ["train", "cand"], "vlm_weight": 0.5},
         "F1@all-lr-para-all3k-vkd-w25": {**_CTRL6, "vlm_kd": ["train", "cand"], "vlm_weight": 0.25},
     },
+    # Round 6c (2026-11-30): the 9,307 Argon lists of cand2 on top of the 4,000 (13.3k lists), in
+    # the recipes session A/B picked. Argon only: cand2's 1,424 Flash lists (cand2f) are compared
+    # with as many Argon lists at the 1k size, where a source of 1,400 lists can still show
+    # (1,000 judged tasks, EN, plus the listwise term on MS-LaTTE lists of the one or the other
+    # model; controls F1@1k-vj, -vj-s1). -vkd2 of the small model is the 4k -> 13.3k test; the
+    # kd-final arm also drops -vkd's double count, so it differs from it in two things.
+    "round6c": {
+        "F1@all-large-para-all3k-vkd2": {"pool_tasks": None, "holdout": True, "epochs": 4,
+                                         "model": "intfloat/multilingual-e5-large", "chunk_tokens": 2048,
+                                         "teacher": ["F1@all-large-all3k"], "kd_weight": 0.0, "para": "graded",
+                                         "sel": {"active": None, "random": None},
+                                         "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5},
+        "F1@all-kd-final-vkd2": {"pool_tasks": None, "holdout": True, "lr": 5e-5, "epochs": 10,
+                                 "teacher": ["F1@all-large-e8"], "kd_weight": 1.0,
+                                 "sel": {"active": None, "random": None}, "para": "graded",
+                                 "distill_sources": ["distill-mslatte", "distill-cand"],
+                                 "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5},
+        "F1@all-lr-para-all3k-vkd2": {**_CTRL6, "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5},
+        "F1@1k-kd-argon": {**_AB, **_LISTS, "vlm_kd": ["cand2"]},
+        "F1@1k-kd-flash": {**_AB, **_LISTS, "vlm_kd": ["cand2f"]},
+        "F1@1k-kd-argon-s1": {**_AB, **_LISTS, "vlm_kd": ["cand2"], "seed": 1},
+        "F1@1k-kd-flash-s1": {**_AB, **_LISTS, "vlm_kd": ["cand2f"], "seed": 1},
+    },
     # Round 6b's A/B of the labels themselves (short: F1@1k's recipe, ~20 min each), EN rows
     # only so the arms hold the same kind of rows: the 1,000 VLM-reranked judged training
     # tasks with the judge's grades (-vj) or the VLM's (-vv), and 1,000 / 3,000 VLM-labelled
@@ -294,7 +321,8 @@ def _h(s: str) -> int:
 class Data:
     def __init__(self, root: Path, pool_tasks, holdout: bool, smoke: bool, distill_sources=(),
                  para=None, teacher=None, sel=None, pool_langs=None, sel_only=False, mp=None,
-                 adv=False, vlm_rows=(), vlm_only=None, vlm_n=None, vlm_kd=(), train_langs=None):
+                 adv=False, vlm_rows=(), vlm_only=None, vlm_n=None, vlm_kd=(), train_langs=None,
+                 vlm_kd_src=None, vlm_kd_n=None):
         self.manifest = json.loads((root / "manifest.json").read_text())
         self.icons = read_jsonl(root / "icons.jsonl")
         self.docs = [self.manifest["passage_prefix"] + r["doc"] for r in self.icons]
@@ -313,6 +341,13 @@ class Data:
         if (vlm_rows or vlm_only or vlm_kd) and not self.vlm:
             raise SystemExit("this run uses VLM labels, and the data has no vlm.jsonl")
         vlm_rows, vlm_kd = set(vlm_rows or ()), set(vlm_kd or ())
+        kd_ids = {t for t, r in self.vlm.items() if r["set"] in vlm_kd}
+        if vlm_kd_src:            # the lists of these sources' tasks only (distill-mslatte, ...)
+            kd_ids &= {q["task_id"] for q in qs if q["source"] in vlm_kd_src}
+        if vlm_kd_n:              # n lists in a fixed hash order
+            if len(kd_ids) < vlm_kd_n:
+                raise SystemExit(f"--vlm-kd-n {vlm_kd_n}: only {len(kd_ids)} lists in {sorted(vlm_kd)}")
+            kd_ids = set(sorted(kd_ids, key=lambda t: _h("f1-vlmkd:" + t))[:vlm_kd_n])
         for i, q in enumerate(qs):
             q["_i"] = i                       # row of the teacher's score arrays
             q["grades"] = {int(k): v for k, v in q["grades"].items()}
@@ -320,7 +355,7 @@ class Data:
             lab = self.vlm.get(q["task_id"])
             if lab and lab["set"] in vlm_rows:
                 vlm_grade_row(q, lab)
-            if lab and lab["set"] in vlm_kd:
+            if lab and q["task_id"] in kd_ids:
                 q["vlm_list"] = [int(x) for x in lab["order"] if int(x) not in self.held]
                 q["vlm_k"] = sum(1 for g in lab["grades"].values() if g >= 2)
             q["pos"] = [i for i in q["grades"] if i not in self.held]
@@ -405,6 +440,11 @@ class Data:
             extra = [q for q in qs if q.get("vlm_list") and q["split"] == "train" and not q["pos"]
                      and id(q) not in have and q["source"].startswith(("distill", "pool"))]
             self.pool += extra
+            # A distillation row among them is in the run already as a pool row (which gets the
+            # distillation loss too); until 2026-11-30 it stayed in both, twice per epoch
+            # (F1@all-kd-final-vkd).
+            ids = {id(q) for q in extra}
+            self.distill = [q for q in self.distill if id(q) not in ids]
             self.vlm_list_rows = sum(1 for q in self.pool if q.get("vlm_list"))
         if self.distill and teacher is None:
             raise SystemExit("distillation rows need a teacher (--teacher or the run's preset)")
@@ -773,7 +813,7 @@ def train(name: str, pool_tasks, holdout: bool, a, data_root: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     data = Data(data_root, pool_tasks, holdout, a.smoke, a.distill_sources or (), a.para, teacher,
                 a.sel, a.pool_langs, a.sel_only, a.mp, a.adv, a.vlm_rows, a.vlm_only, a.vlm_n,
-                a.vlm_kd, a.train_langs)
+                a.vlm_kd, a.train_langs, a.vlm_kd_src, a.vlm_kd_n)
     t_loss = teacher if a.kd_weight > 0 else None
     log(f"{name}: device {dev}; {data.pool_task_count} pool tasks ({len(data.pool)} rows), "
         f"{len(data.free)} free-signal rows ({a.free_per_epoch} per epoch), {len(data.distill)} "
@@ -1162,6 +1202,9 @@ def main() -> None:
     ap.add_argument("--vlm-n", type=int, default=None, help="with --vlm-only: this many tasks (hash order)")
     ap.add_argument("--vlm-kd", type=lambda s: s.split(","), default=[],
                     help="VLM sets whose rankings train the listwise term (--vlm-weight)")
+    ap.add_argument("--vlm-kd-src", type=lambda s: s.split(","), default=None,
+                    help="with --vlm-kd: lists of these row sources only (e.g. distill-mslatte)")
+    ap.add_argument("--vlm-kd-n", type=int, default=None, help="with --vlm-kd: this many lists (hash order)")
     ap.add_argument("--vlm-weight", type=float, default=0.0, help="weight of the listwise VLM term")
     ap.add_argument("--vlm-k", type=int, default=5, help="ListMLE depth cap (the VLM's top k)")
     ap.add_argument("--train-langs", type=lambda s: s.split(","), default=None,

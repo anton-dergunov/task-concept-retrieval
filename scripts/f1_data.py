@@ -2,7 +2,7 @@
 """Build F1's training data (docs/f1-dual-encoder.md §2) into one tarball for Colab.
 
     python scripts/f1_data.py build [--smoke]
-    python scripts/f1_data.py repack [--smoke] [--teachers T,..]   # same data, current scripts (+ teacher scores)
+    python scripts/f1_data.py repack [--smoke] [--teachers T,..]   # same rows, current scripts and VLM labels (+ teacher scores)
     python scripts/f1_data.py import <runs dir, f1_runs.tar.zst or .zip>   # Kaggle / Colab results back
 
 `import` copies each finished run's best/ checkpoint to .cache/models/F1[-<tag>]/ (where
@@ -22,8 +22,8 @@ text), unpacking to f1_data[_smoke]/ with
                   tasks in no pool or eval set, distill-cand = generated candidates; used
                   only by runs with a teacher, docs/next-data-and-distillation.md)
   vlm.jsonl       round 6's VLM labels (tcr/finetune.py VLM_LABELS): task_id, set (train /
-                  cand), order (icon indices, the VLM's ranking of the big model's top 20),
-                  grades {icon index: 0-3}; only tasks with rows here
+                  cand / cand2, and cand2f for cand2's Flash answers), order (icon
+                  indices, the VLM's ranking of the big model's top 20), grades {icon index: 0-3}; only tasks with rows here
   teacher/<run>.npz  teacher scores for this queries.jsonl, when an earlier build's rows are
                   an exact prefix of it: that build's scores (data/private/f1/teacher/,
                   from Kaggle) extended on the Mac to the new rewrite rows (--teachers), so
@@ -95,7 +95,9 @@ def write(data: dict, smoke: bool, teachers=(), threads: int = 2) -> Path:
 
 
 def write_vlm(data: dict, out: Path) -> None:
-    """Round 6's VLM labels as icon indices, for the tasks that have rows in this build."""
+    """Round 6's VLM labels as icon indices, for the tasks that have rows in this build. A
+    list by Gemini Flash gets its own set name (cand2f): its grades are more generous than
+    Argon's, so a run uses it only when asked to."""
     index = {r["name"]: i for i, r in enumerate(data["icons"])}
     ids = {q["task_id"] for q in data["queries"]}
     from tcr.datasets import read_jsonl
@@ -109,7 +111,8 @@ def write_vlm(data: dict, out: Path) -> None:
                     continue
                 order = [index[x] for x in r["order"] if x in index]
                 grades = {str(index[x]): int(g) for x, g in r["grades"].items() if x in index}
-                f.write(json.dumps({"task_id": r["task_id"], "set": s, "order": order, "grades": grades}) + "\n")
+                f.write(json.dumps({"task_id": r["task_id"], "set": s + ("f" if "flash" in (r.get("model") or "") else ""),
+                                    "order": order, "grades": grades}) + "\n")
                 n += 1
     print(f"vlm.jsonl: {n} tasks", file=sys.stderr)
 
@@ -279,6 +282,10 @@ def main() -> None:
             # the big model's rewrite filter, beside F1-all-large-e8.
             extend_teachers(finetune.OUT_DIR / "f1_data.prev" / "queries.jsonl", out,
                             [t for t in args.teachers.split(",") if t], args.threads)
+        # VLM labels exported since the build (cand2); queries.jsonl and teacher scores untouched
+        with open(out / "icons.jsonl", encoding="utf-8") as fi, open(out / "queries.jsonl", encoding="utf-8") as fq:
+            write_vlm({"icons": [json.loads(l) for l in fi if l.strip()],
+                       "queries": [{"task_id": json.loads(l)["task_id"]} for l in fq if l.strip()]}, out)
         tar = pack(out)
         print(f"-> {tar} ({tar.stat().st_size / 1e6:.1f} MB); queries.jsonl sha1 {sha[:12]} unchanged")
         return
