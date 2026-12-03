@@ -30,6 +30,7 @@ text), unpacking to f1_data[_smoke]/ with
                   a Kaggle session needs no teacher checkpoint for the rewrite filter
   train_f1.py     the training script, so the tarball is all Colab / Kaggle needs
   i1_embed.py     glyph-image encoder for method I1 (tcr/methods/image.py)
+  kaggle_session.py  the notebook's helpers (setup, restore, run, finish; docs/f1-kaggle-run.md)
   glyphs/<name>.png  each icon's glyph, 256 px, black on white (public)
 No eval-set task or label is in it (asserted in tcr.finetune.build).
 """
@@ -184,7 +185,7 @@ def extend_teachers(old_q: Path, out: Path, tags, threads: int) -> None:
 def pack(out: Path) -> Path:
     """Copy the current scripts into a built data dir and tar it. `repack` uses this alone:
     queries.jsonl stays byte-identical, so teacher scores keyed by its hash stay valid."""
-    for script in ("train_f1.py", "i1_embed.py"):
+    for script in ("train_f1.py", "i1_embed.py", "kaggle_session.py"):
         shutil.copy(ROOT / "scripts" / script, out / script)
     tar = finetune.OUT_DIR / f"{out.name}.tar.gz"
     with tarfile.open(tar, "w:gz") as t:

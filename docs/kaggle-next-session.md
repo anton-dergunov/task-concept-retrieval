@@ -1,0 +1,151 @@
+# Next Kaggle sessions: round 6c, sessions D1 and D2 (prepared 2026-12-03)
+
+The standing rules (settings, the bucket, persistence, limits) are in
+[f1-kaggle-run.md](f1-kaggle-run.md); this file holds only what these two sessions run.
+It is replaced for each new session; earlier versions are in git.
+
+## Why
+
+Session C (2026-12-02/03) finished three runs (imported 2026-12-03), but its big run,
+`F1@all-large-para-all3k-vkd2` (e5-large with all 13.3k Argon VLM lists), paused at step
+3144 of 3500 and its resume state was lost with the interactive VM. It was the best big
+model so far on validation: nDCG@5 0.6245 at the pause and still rising, against 0.607 for
+`-vkd` (4k lists) and 0.592 for `F1@all-large-para-all3k`. So it is rerun from the start:
+~12.5 h of training, more than one session, so it pauses at 660 min (D1) and finishes in a
+short second session (D2). The Flash A/B (planned for session D) fills GPU 1 in D1.
+
+Quota: account 2 showed 11:33 of 30 h used on 2026-12-03, so 18.5 h are left; D1 + D2
+take ~13 h.
+
+## Before D1 (once)
+
+1. **Persistence test** (2 minutes, CPU, no GPU quota): [f1-kaggle-run.md](f1-kaggle-run.md)
+   "Persistence", steps 1–4.
+2. **The bucket**: [f1-kaggle-run.md](f1-kaggle-run.md) "The bucket", steps 1–5 (~10 min).
+   Without it D1 still runs, but you must be there at the end to download, and the paused
+   run then survives only through persistence.
+3. **Upload the data**: Kaggle → *Datasets* → account 2's F1 dataset → *New Version* →
+   upload `data/private/f1/f1_data.tar.gz` (114.7 MB, built 2026-12-03). Same rows, VLM
+   lists and teacher scores as round 6c's version (checked byte for byte); new is
+   `kaggle_session.py`, the cells' helpers. Round 6c's tarball is kept as
+   `f1_data.round6c.tar.gz`.
+
+## Session D1 (~11.3 h)
+
+**Inputs:** only the new dataset version (remove every other input from the notebook:
+no notebook outputs are needed).
+**Settings:** GPU T4 ×2, Internet on, Persistence **Files only**, secret `GCS_KEY` attached.
+
+| GPU | queue | estimate |
+|---|---|---|
+| 0 | `F1@all-large-para-all3k-vkd2` from the start (3,500 steps, ~12.5 s each), pauses at 660 min near step 3,150 | 11 h |
+| 1 | the Flash A/B at F1@1k's size: `F1@1k-kd-argon`, `F1@1k-kd-flash` and their `-s1` seeds (1,000 judged EN tasks + the listwise term on 1,424 MS-LaTTE lists by Argon or by Flash) | ~1.7 h, then idle |
+
+Start the session, then at once *Run All*: the 12 h limit counts from the start.
+
+```python
+# 1. Setup: check the data, GPUs and the bucket
+import sys
+from pathlib import Path
+sys.path.insert(0, str(next(Path("/kaggle/input").rglob("kaggle_session.py")).parent))
+import kaggle_session as ks
+ks.setup("6c-D1", vlm_sets={"cand2": 9307, "cand2f": 1424})
+```
+
+```python
+# 2. Train: GPU 0 the big model (pauses at 660 min), GPU 1 the Flash A/B
+ks.run({
+    0: ["--run F1@all-large-para-all3k-vkd2 --max-minutes 660 --state-at pause"],
+    1: ["--run F1@1k-kd-argon,F1@1k-kd-flash,F1@1k-kd-argon-s1,F1@1k-kd-flash-s1"],
+})
+```
+
+```python
+# 3. Package the finished runs, upload them and the paused run to the bucket
+ks.finish()
+```
+
+**Check:**
+
+- Cell 1, within a minute: `shipped teacher scores match: ['F1-all-large-all3k',
+  'F1-all-large-e8']`, `VLM lists: {... 'cand2': 9307, 'cand2f': 1424}`, two Tesla T4
+  lines, and `bucket gs://…/f1/6c-D1/: write, read and delete work`. If it says `NO BUCKET`
+  instead, the secret is not attached: fix that and run cell 1 again before cell 2.
+- Cell 2's first report (after 5 min): gpu0.log at `step 20/3500` (about 12 s/step) after
+  `15283 rows with a VLM list`; gpu1.log on `F1@1k-kd-argon`, past its first steps.
+- Every 10 min cell 2 prints the last two lines of each log. GPU 1 ends after ~1.7 h; GPU 0
+  ends with `paused at step 31xx; rerun the same command to resume`.
+- Cell 3 (~5 min): `finished this session: ['F1-1k-kd-argon', 'F1-1k-kd-argon-s1',
+  'F1-1k-kd-flash', 'F1-1k-kd-flash-s1']`, then three `uploaded …` lines (the archive, and
+  the paused run's directory, ~5–6 GB) and `DONE`.
+
+Then stop the session (*Stop Session*, or the power button): the GPU hours count until
+then. Nothing needs downloading in the browser.
+
+If you interrupt cell 2, training goes on in the background: `ks.watch()` waits again,
+`ks.stop()` ends it.
+
+## Session D2 (~1.7 h), after D1
+
+**Inputs and settings:** the same notebook, the same dataset version, the same settings.
+
+```python
+# 1. Setup (persistence brings back D1's /kaggle/working)
+import sys
+from pathlib import Path
+sys.path.insert(0, str(next(Path("/kaggle/input").rglob("kaggle_session.py")).parent))
+import kaggle_session as ks
+ks.setup("6c-D2", vlm_sets={"cand2": 9307, "cand2f": 1424}, min_free_gb=5)
+```
+
+```python
+# 2. The paused run: from /kaggle/working if persistence kept it whole, else from the bucket
+ks.restore("F1-all-large-para-all3k-vkd2")
+```
+
+```python
+# 3. Train: finish the big model (~350 steps); GPU 1 has nothing to do
+ks.run({0: ["--run F1@all-large-para-all3k-vkd2 --max-minutes 200 --state-at pause"]})
+```
+
+```python
+# 4. Package and upload
+ks.finish()
+```
+
+**Check:** cell 1 says `/kaggle/working already holds (persistence): … paused
+['F1-all-large-para-all3k-vkd2']` if persistence worked (write down whether it did; it
+answers the persistence question). Cell 2 says `resume state found in /kaggle/working`
+or `restored from the bucket`. After 5 min gpu0.log has `resumed at step 31xx`. Cell 4:
+`finished this session: ['F1-all-large-para-all3k-vkd2']`, the upload, and the paused copy
+deleted from the bucket.
+
+## On the Mac, after each session
+
+D1 (the Flash A/B):
+
+```bash
+.venv/bin/python scripts/f1_bucket.py fetch 6c-D1
+nice -n 15 .venv/bin/python scripts/silver_eval.py --methods F1@1k-kd-argon,F1@1k-kd-flash,F1@1k-kd-argon-s1,F1@1k-kd-flash-s1 --versions v2
+nice -n 15 .venv/bin/python scripts/silver_paired.py F1@1k-kd-flash:F1@1k-kd-argon F1@1k-kd-flash-s1:F1@1k-kd-argon-s1 F1@1k-kd-argon:F1@1k-vj F1@1k-kd-flash:F1@1k-vj --extra-grades g1,g2,g3,g4,g5,g6
+```
+
+D2 (the big model):
+
+```bash
+.venv/bin/python scripts/f1_bucket.py fetch 6c-D2
+nice -n 15 .venv/bin/python scripts/silver_eval.py --methods F1@all-large-para-all3k-vkd2 --versions v2
+nice -n 15 .venv/bin/python scripts/silver_paired.py F1@all-large-para-all3k-vkd2:F1@all-large-para-all3k-vkd F1@all-large-para-all3k-vkd2:F1@all-large-para-all3k --extra-grades g1,g2,g3,g4,g5,g6
+```
+
+`fetch` downloads to `~/Downloads/f1_runs-<tag>.tar.zst`, imports it and deletes the
+bucket's copy. Without the bucket: download `f1_runs.tar.zst` from the notebook and run
+`.venv/bin/python scripts/f1_data.py import ~/Downloads/f1_runs.tar.zst` instead.
+
+## Continue in a new Claude Code session
+
+> Read CLAUDE.md, docs/next-data-and-distillation.md and docs/kaggle-next-session.md.
+> Round 6c's sessions D1 and D2 are imported and scored. Compare each new run with its
+> reference (paired ΔnDCG@5 with interval, hit@1 wins/losses, Personal separately), write
+> the results into f1-dual-encoder.md and next-data-and-distillation.md, and record
+> whether Kaggle's persistence kept the paused run.

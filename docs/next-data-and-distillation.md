@@ -383,6 +383,11 @@ well as the judge's and -vc gains on top. The author's console showed ~$54 of cr
 **Kaggle round 6c (2026-11-30; f1-kaggle-run.md "Round 6c"):** cand2's 9,307 Argon lists in
 the big and the small model's recipes (13.3k lists in all), session B's paused big run, and
 Argon against Flash lists at the 1k size. Account 2, ~14 h.
+**Session C (2026-12-02/03, interactive)** finished the resumed `-vkd` big run and both small
+`-vkd2` arms; the big `-vkd2` run paused at step 3144 of 3500 (val nDCG@5 0.6245, against
+0.607 for -vkd) and its resume state was lost with the VM. It reruns in sessions D1/D2
+([kaggle-next-session.md](kaggle-next-session.md)), with the Flash A/B, the first sessions
+that upload to the bucket and use Kaggle's persistence (f1-kaggle-run.md §4–5).
 
 **After round 6: a second stage** that reorders the big model's top 10 (a cross-encoder or
 late interaction): [reranker-plan.md](reranker-plan.md).
