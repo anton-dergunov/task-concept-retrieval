@@ -273,6 +273,19 @@ PLANS = {
         "F1@1k-kd-flash": {**_AB, **_LISTS, "vlm_kd": ["cand2f"]},
         "F1@1k-kd-argon-s1": {**_AB, **_LISTS, "vlm_kd": ["cand2"], "seed": 1},
         "F1@1k-kd-flash-s1": {**_AB, **_LISTS, "vlm_kd": ["cand2f"], "seed": 1},
+        # Container headings (2026-12-03, f1-dual-encoder.md "Round 6c session C"): with the
+        # parent, Realistic's tasks under headings such as an ideas list or a goals list
+        # collapse onto an icon of the heading itself. These arms put a content-free heading
+        # (BUCKETS) before 20% of the title-form rows, labels unchanged, so the model learns
+        # to look past it. Controls: the same recipes without it (-vkd2).
+        "F1@all-lr-para-all3k-vkd2-bk": {**_CTRL6, "vlm_kd": ["train", "cand", "cand2"],
+                                         "vlm_weight": 0.5, "bucket_p": 0.2},
+        "F1@all-kd-final-vkd2-bk": {"pool_tasks": None, "holdout": True, "lr": 5e-5, "epochs": 10,
+                                    "teacher": ["F1@all-large-e8"], "kd_weight": 1.0,
+                                    "sel": {"active": None, "random": None}, "para": "graded",
+                                    "distill_sources": ["distill-mslatte", "distill-cand"],
+                                    "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5,
+                                    "bucket_p": 0.2},
     },
     # Round 6b's A/B of the labels themselves (short: F1@1k's recipe, ~20 min each), EN rows
     # only so the arms hold the same kind of rows: the 1,000 VLM-reranked judged training
@@ -288,6 +301,24 @@ PLANS = {
     },
 }
 ALL_RUNS = {n: c for plan in PLANS.values() for n, c in plan.items()}
+
+# Content-free container headings for --bucket-p, per query language. Hand-written; any that
+# equals an eval set's parent heading was removed (checked on the Mac, 2026-12-03), so no
+# eval text enters training.
+BUCKETS = {
+    "en": ["Inbox", "Someday", "Someday / Maybe", "Maybe later", "Misc", "Miscellaneous", "Backlog", "Later", "Next actions", "To do", "Todo", "Notes", "Quick capture",
+           "Captured", "Waiting for", "Archive", "Goals", "This week", "Today",
+           "This month", "Q1", "Q3 plan", "2027", "Stuff", "Things to try", "Wishlist", "Other",
+           "Loose ends", "Open items", "Parking lot", "Unsorted", "Brain dump"],
+    "es": ["Bandeja de entrada", "Algún día", "Algún día / Quizás", "Varios", "Pendientes",
+           "Tareas", "Más tarde", "Esta semana", "Hoy", "Proyectos", "Objetivos", "Notas",
+           "Cosas por probar", "Lista de deseos", "Archivo", "En espera", "Captura rápida",
+           "Ideas sueltas", "Otros", "Sin clasificar", "Este mes", "2027"],
+    "ru": ["Входящие", "Когда-нибудь", "Разное", "Идеи", "Задачи", "Дела", "Позже",
+           "На этой неделе", "Сегодня", "Проекты", "Цели", "Заметки", "Попробовать",
+           "Список желаний", "Архив", "Ожидание", "Быстрые заметки", "Прочее", "Бэклог",
+           "Случайные идеи", "Без категории", "В этом месяце", "2027"],
+}
 NEG = -1e4      # masked logit (fp32)
 
 
@@ -634,6 +665,9 @@ def batch_loss(enc: Encoder, data: Data, rows: list, rng: random.Random, a, bank
     col = {ic: j for j, ic in enumerate(icons)}
     forms = [1 if q.get("text_parent") and rng.random() < a.parent_p else 0 for q in rows]
     texts = [q["text_parent"] if f else q["text"] for q, f in zip(rows, forms)]
+    if getattr(a, "bucket_p", 0) > 0:          # rng is drawn only here, so other runs are unchanged
+        texts = [f"{rng.choice(BUCKETS.get(q['lang'], BUCKETS['en']))}: {t}"
+                 if f == 0 and rng.random() < a.bucket_p else t for q, f, t in zip(rows, forms, texts)]
     Q = enc([man["query_prefix"] + t for t in texts], man["max_query_len"])
     P = enc([data.docs[i] for i in icons], a.max_passage_len)
     B, M = len(rows), len(icons)
@@ -1222,6 +1256,9 @@ def main() -> None:
     ap.add_argument("--i2q-weight", type=float, default=0.3)
     ap.add_argument("--free-per-epoch", type=int, default=25000)
     ap.add_argument("--parent-p", type=float, default=0.5)
+    ap.add_argument("--bucket-p", type=float, default=0.0,
+                    help="put a content-free container heading (BUCKETS) before this share of the "
+                         "title-form rows, labels and teacher targets unchanged")
     ap.add_argument("--max-passage-len", type=int, default=256)
     ap.add_argument("--evals-per-epoch", type=int, default=2)
     ap.add_argument("--patience", type=int, default=3)

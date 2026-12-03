@@ -12,7 +12,11 @@ Session C (2026-12-02/03) finished three runs (imported 2026-12-03), but its big
 model so far on validation: nDCG@5 0.6245 at the pause and still rising, against 0.607 for
 `-vkd` (4k lists) and 0.592 for `F1@all-large-para-all3k`. So it is rerun from the start:
 ~12.5 h of training, more than one session, so it pauses at 660 min (D1) and finishes in a
-short second session (D2). The Flash A/B (planned for session D) fills GPU 1 in D1.
+short second session (D2). GPU 1 in D1 takes the Flash A/B (planned for session D) and a
+label-free fix for the parent heading: Realistic's container headings ("Random Ideas",
+"Long-Term Goals") pull their tasks onto an icon of the heading, and the VLM lists made it
+worse (f1-dual-encoder.md "The parent heading on Realistic"). The two `-bk` arms put a
+content-free heading before 20% of the title-form rows, labels unchanged.
 
 Quota: account 2 showed 11:33 of 30 h used on 2026-12-03, so 18.5 h are left; D1 + D2
 take ~13 h.
@@ -25,9 +29,10 @@ take ~13 h.
    Without it D1 still runs, but you must be there at the end to download, and the paused
    run then survives only through persistence.
 3. **Upload the data**: Kaggle → *Datasets* → account 2's F1 dataset → *New Version* →
-   upload `data/private/f1/f1_data.tar.gz` (114.7 MB, built 2026-12-03). Same rows, VLM
-   lists and teacher scores as round 6c's version (checked byte for byte); new is
-   `kaggle_session.py`, the cells' helpers. Round 6c's tarball is kept as
+   upload `data/private/f1/f1_data.tar.gz` (114.7 MB, built 2026-12-03 at 12:20). Same rows,
+   VLM lists and teacher scores as round 6c's version (checked byte for byte); new are
+   `kaggle_session.py`, the cells' helpers, and train_f1.py's `-bk` arms (`--bucket-p`; runs
+   without it are unchanged, so the vkd2 rerun is round 6c's recipe exactly). Round 6c's tarball is kept as
    `f1_data.round6c.tar.gz`.
 
 ## Session D1 (~11.3 h)
@@ -39,7 +44,7 @@ no notebook outputs are needed).
 | GPU | queue | estimate |
 |---|---|---|
 | 0 | `F1@all-large-para-all3k-vkd2` from the start (3,500 steps, ~12.5 s each), pauses at 660 min near step 3,150 | 11 h |
-| 1 | the Flash A/B at F1@1k's size: `F1@1k-kd-argon`, `F1@1k-kd-flash` and their `-s1` seeds (1,000 judged EN tasks + the listwise term on 1,424 MS-LaTTE lists by Argon or by Flash) | ~1.7 h, then idle |
+| 1 | the Flash A/B at F1@1k's size: `F1@1k-kd-argon`, `F1@1k-kd-flash` and their `-s1` seeds (1,000 judged EN tasks + the listwise term on 1,424 MS-LaTTE lists by Argon or by Flash), ~1.7 h; then `F1@all-lr-para-all3k-vkd2-bk` (~2.3 h) and `F1@all-kd-final-vkd2-bk` (~3.8 h) | ~7.8 h |
 
 Start the session, then at once *Run All*: the 12 h limit counts from the start.
 
@@ -53,10 +58,11 @@ ks.setup("6c-D1", vlm_sets={"cand2": 9307, "cand2f": 1424})
 ```
 
 ```python
-# 2. Train: GPU 0 the big model (pauses at 660 min), GPU 1 the Flash A/B
+# 2. Train: GPU 0 the big model (pauses at 660 min); GPU 1 the Flash A/B, then the -bk arms
 ks.run({
     0: ["--run F1@all-large-para-all3k-vkd2 --max-minutes 660 --state-at pause"],
-    1: ["--run F1@1k-kd-argon,F1@1k-kd-flash,F1@1k-kd-argon-s1,F1@1k-kd-flash-s1"],
+    1: ["--run F1@1k-kd-argon,F1@1k-kd-flash,F1@1k-kd-argon-s1,F1@1k-kd-flash-s1",
+        "--run F1@all-lr-para-all3k-vkd2-bk,F1@all-kd-final-vkd2-bk --max-minutes 300"],
 })
 ```
 
@@ -73,10 +79,12 @@ ks.finish()
   instead, the secret is not attached: fix that and run cell 1 again before cell 2.
 - Cell 2's first report (after 5 min): gpu0.log at `step 20/3500` (about 12 s/step) after
   `15283 rows with a VLM list`; gpu1.log on `F1@1k-kd-argon`, past its first steps.
-- Every 10 min cell 2 prints the last two lines of each log. GPU 1 ends after ~1.7 h; GPU 0
-  ends with `paused at step 31xx; rerun the same command to resume`.
+- Every 10 min cell 2 prints the last two lines of each log. GPU 1 reaches the `-bk` arms
+  after ~1.7 h and ends after ~7.8 h; GPU 0 ends with `paused at step 31xx; rerun the same
+  command to resume`.
 - Cell 3 (~5 min): `finished this session: ['F1-1k-kd-argon', 'F1-1k-kd-argon-s1',
-  'F1-1k-kd-flash', 'F1-1k-kd-flash-s1']`, then three `uploaded …` lines (the archive, and
+  'F1-1k-kd-flash', 'F1-1k-kd-flash-s1', 'F1-all-kd-final-vkd2-bk',
+  'F1-all-lr-para-all3k-vkd2-bk']`, then two `uploaded …` lines (the archive, ~2.5 GB, and
   the paused run's directory, ~5–6 GB) and `DONE`.
 
 Then stop the session (*Stop Session*, or the power button): the GPU hours count until
@@ -122,13 +130,17 @@ deleted from the bucket.
 
 ## On the Mac, after each session
 
-D1 (the Flash A/B):
+D1 (the Flash A/B and the -bk arms):
 
 ```bash
 .venv/bin/python scripts/f1_bucket.py fetch 6c-D1
-nice -n 15 .venv/bin/python scripts/silver_eval.py --methods F1@1k-kd-argon,F1@1k-kd-flash,F1@1k-kd-argon-s1,F1@1k-kd-flash-s1 --versions v2
-nice -n 15 .venv/bin/python scripts/silver_paired.py F1@1k-kd-flash:F1@1k-kd-argon F1@1k-kd-flash-s1:F1@1k-kd-argon-s1 F1@1k-kd-argon:F1@1k-vj F1@1k-kd-flash:F1@1k-vj --extra-grades g1,g2,g3,g4,g5,g6
+nice -n 15 .venv/bin/python scripts/silver_eval.py --methods F1@1k-kd-argon,F1@1k-kd-flash,F1@1k-kd-argon-s1,F1@1k-kd-flash-s1,F1@all-lr-para-all3k-vkd2-bk,F1@all-kd-final-vkd2-bk --versions v2
+nice -n 15 .venv/bin/python scripts/silver_paired.py F1@1k-kd-flash:F1@1k-kd-argon F1@1k-kd-flash-s1:F1@1k-kd-argon-s1 F1@1k-kd-argon:F1@1k-vj F1@1k-kd-flash:F1@1k-vj F1@all-lr-para-all3k-vkd2-bk:F1@all-lr-para-all3k-vkd2 F1@all-kd-final-vkd2-bk:F1@all-kd-final-vkd2 --extra-grades g1,g2,g3,g4,g5,g6
+nice -n 15 .venv/bin/python scripts/parent_effect.py --methods F1@all-lr-para-all3k-vkd2,F1@all-lr-para-all3k-vkd2-bk,F1@all-kd-final-vkd2,F1@all-kd-final-vkd2-bk
 ```
+
+The -bk question: does Realistic's parent view rise above its title view again (Δ > 0,
+collapse down from 0.41–0.45) without a loss on Personal or in the title view?
 
 D2 (the big model):
 
@@ -141,11 +153,3 @@ nice -n 15 .venv/bin/python scripts/silver_paired.py F1@all-large-para-all3k-vkd
 `fetch` downloads to `~/Downloads/f1_runs-<tag>.tar.zst`, imports it and deletes the
 bucket's copy. Without the bucket: download `f1_runs.tar.zst` from the notebook and run
 `.venv/bin/python scripts/f1_data.py import ~/Downloads/f1_runs.tar.zst` instead.
-
-## Continue in a new Claude Code session
-
-> Read CLAUDE.md, docs/next-data-and-distillation.md and docs/kaggle-next-session.md.
-> Round 6c's sessions D1 and D2 are imported and scored. Compare each new run with its
-> reference (paired ΔnDCG@5 with interval, hit@1 wins/losses, Personal separately), write
-> the results into f1-dual-encoder.md and next-data-and-distillation.md, and record
-> whether Kaggle's persistence kept the paused run.

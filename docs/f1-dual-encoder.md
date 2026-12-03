@@ -904,3 +904,84 @@ g1–g6, title / parent view. The big run paused at step 2,711 of 3,208.
 - **The big run is ahead of its control before the end:** val nDCG@5 0.6042 at step 2,711,
   against 0.5918 at the end of F1@all-large-para-all3k. Silver follows the resume.
 - Next: round 6c (f1-kaggle-run.md "Round 6c"): the cand2 lists.
+
+### Round 6c session C: the VLM lists on the big model, 4k vs 13.3k lists (ran 2026-12-02/03; silver 2026-12-03)
+
+[results/silver/2026-12-03.md](../results/silver/2026-12-03.md); paired ΔnDCG@5 on judge +
+g1–g6, title / parent view (`silver_paired.py`); nDCG@5 on plain silver with the parent;
+held-out = validation nDCG@5 at the best step. The first interactive session (commits
+queued for days): the resumed big run and both small arms finished, but the big run with
+all lists, F1@all-large-para-all3k-vkd2, paused at step 3,144 of 3,500 and its resume state
+was lost with the VM (it reruns in sessions D1/D2, [kaggle-next-session.md](kaggle-next-session.md)).
+
+| comparison | title | parent | nDCG@5 (A, B) | held-out (A, B) |
+|---|---:|---:|---:|---:|
+| F1@all-large-para-all3k-vkd vs F1@all-large-para-all3k | **+0.026** | **+0.024** | 0.556, 0.536 | 0.607, 0.592 |
+| F1@all-lr-para-all3k-vkd2 vs -vkd (13.3k vs 4k lists) | +0.019 | +0.010 | 0.515, 0.504 | 0.571, 0.559 |
+| F1@all-lr-para-all3k-vkd2 vs F1@all-lr-para-all3k | +0.038 | +0.031 | 0.515, 0.486 | 0.571, 0.544 |
+| F1@all-kd-final-vkd2 vs F1@all-kd-final-vkd | +0.017 | +0.009 | 0.522, 0.515 | 0.582, 0.573 |
+| F1@all-kd-final-vkd2 vs F1@all-kd-final | +0.034 | +0.029 | 0.522, 0.497 | 0.582, 0.561 |
+
+All intervals exclude zero; hit@1 wins / losses are 293 / 204 for the big model and
+195 / 172 (p = 0.25) for kd-final-vkd2 over -vkd with the parent, p ≤ 0.003 elsewhere.
+
+- **The VLM's order lifts the big model as much as the small one:** +0.024 with the parent
+  (Personal +0.019; hit@1 0.693 against 0.673). F1@all-large-para-all3k-vkd is the big
+  model's candidate. The term was learned from a VLM that sees the glyphs and reranks the
+  big model's own top 20, so it is a teacher the dual encoder cannot copy by itself; it
+  keeps paying at 335M parameters, unlike the e5-large text teacher (round 6a: nothing for
+  the student).
+- **More lists still pay** (the clean test, -lr-para, has no distillation rows): 4k → 13.3k
+  lists give +0.019 with the title, +0.010 with the parent. The listwise term over the whole
+  set of VLM lists now gives e5-small +0.031–0.038, more than graded rewrites (+0.019) or
+  distillation (+0.013) did.
+- **Realistic with the parent loses** in both vkd2 small arms (−0.023 and −0.025 against
+  -vkd; Personal +0.006/+0.007), while their title view gains there (+0.013 to +0.033).
+  Looked at below.
+- **The small model's candidate is F1@all-kd-final-vkd2** (0.522 / 0.646 with the parent);
+  the big model leads it by 0.034.
+- **The lost run was ahead:** F1@all-large-para-all3k-vkd2 reached held-out 0.6245 at step
+  3,144, still rising (-vkd: 0.607 at its end). Next: its rerun and the Flash A/B
+  (sessions D1/D2).
+
+#### The parent heading on Realistic (2026-12-03)
+
+`scripts/parent_effect.py` (judge + g1–g6; tasks with a parent; Personal 1,452, Realistic 315):
+
+| method | Δ parent − title, Personal | Realistic | Realistic hit@1 | collapse, Realistic (title → parent) | top-1s differ: title / parent better (Realistic) |
+|---|---:|---:|---:|---:|---:|
+| F1@all-lr-para-all3k | +0.045 | +0.031 | −0.019 | 0.30 → 0.40 | 60 / 64 |
+| F1@all-lr-para-all3k-vkd2 | +0.042 | −0.029 | −0.038 | 0.31 → 0.45 | 73 / 55 |
+| F1@all-kd-final-vkd2 | +0.035 | −0.022 | −0.054 | 0.31 → 0.41 | 71 / 44 |
+| F1@all-large-para-all3k | +0.031 | +0.039 | +0.003 | 0.31 → 0.38 | 55 / 55 |
+| F1@all-large-para-all3k-vkd | +0.033 | +0.004 | −0.016 | 0.33 → 0.36 | 44 / 35 |
+
+*Collapse* = the share of tasks, in parent groups of ≥ 3 dev tasks, whose top-1 is their
+group's most common top-1. On Personal it moves 0.28–0.30 → 0.33 in every run.
+
+- **The parent does not always hurt Realistic** (the old claim): with the recipes before the
+  VLM lists it adds +0.031 (e5-small) and +0.039 (e5-large) nDCG@5. The VLM lists remove
+  that gain on Realistic only: they lift the title view there (e5-small 0.499 → 0.550,
+  e5-large 0.575 → 0.624), the parent view stays flat. The lists' rows have no parent
+  (candidates and MS-LaTTE text), so what they teach reaches the title view first.
+- **The mechanism: the heading pulls its tasks onto an icon of the heading itself.** Even
+  where nDCG@5 gains, hit@1 with the parent is lower on Realistic, and up to 45% of a
+  group's tasks share one top-1 (title view 31%). The failures are container headings,
+  which carry no topic: "Random Ideas" → shuffle_on and casino for a keyboard sampler or an
+  OCR pipeline, "Long-Term Goals" → mountain_flag / flag_circle for a travel fund,
+  "Mental Health" → cognition for "Spend more time outdoors", "Time Management" →
+  clock_arrow_down for "Batch shallow tasks". Topic headings mostly help ("Admin" → the
+  insurance shield, "Foundation Models" → memory_alt for KV-cache work). Personal's
+  headings are mostly topics, the judge sees the full heading path, and the training pool's
+  parents were invented by an LLM as topics (or are MS-LaTTE list names): the model has
+  never seen a heading it should ignore.
+- **What follows:** a heading has to be read as a hint whose weight depends on what it
+  says. Round 6c's sessions D1 test a label-free fix: `--bucket-p 0.2` puts a content-free
+  container heading (train_f1.py `BUCKETS`: inbox, someday, misc, this week, … in EN, ES and
+  RU; any equal to an eval parent removed) before 20% of the title-form rows, labels and
+  teacher targets unchanged (F1@all-lr-para-all3k-vkd2-bk, F1@all-kd-final-vkd2-bk against
+  -vkd2). Success: Realistic's parent view back above its title view, collapse down, Personal
+  unchanged. Other options if it fails: a misleading-parent augmentation (another task's
+  heading), or fusing the two views' scores at query time (two encodes per task: the big
+  model's ~100 ms would double).
+

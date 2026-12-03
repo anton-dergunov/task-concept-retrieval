@@ -8,6 +8,12 @@ guides: [f1-kaggle-run.md](f1-kaggle-run.md) (training) and
 
 ## Where things stand (2026-11-22)
 
+**2026-12-03:** round 6c session C scored (§7 "Kaggle round 6c"): the VLM lists lift both
+models (+0.024 for e5-large, +0.029 for the small candidate). Sessions D1/D2 rerun the lost
+big run with all 13.3k lists and the Flash A/B ([kaggle-next-session.md](kaggle-next-session.md)).
+Best on silver (plain, +parent): big F1@all-large-para-all3k-vkd 0.556 / 0.693, small
+F1@all-kd-final-vkd2 0.522 / 0.646.
+
 Done: Kaggle rounds 3–5, Vertex v1, grade, v2 and g2–g4 (every leader's top-1 judged).
 Round 5 is fully scored (f1-dual-encoder.md §13). The plan now has **two models**: a big
 one on the Mac, which comes first, and a small one for phones and tablets ("Decisions";
@@ -388,6 +394,13 @@ Argon against Flash lists at the 1k size. Account 2, ~14 h.
 0.607 for -vkd) and its resume state was lost with the VM. It reruns in sessions D1/D2
 ([kaggle-next-session.md](kaggle-next-session.md)), with the Flash A/B, the first sessions
 that upload to the bucket and use Kaggle's persistence (f1-kaggle-run.md §4–5).
+Session C's results (f1-dual-encoder.md "Round 6c session C", silver 2026-12-03): the VLM's
+listwise term lifts e5-large by +0.024 nDCG@5 with the parent (F1@all-large-para-all3k-vkd,
+0.556 / 0.693, the big model's candidate); 13.3k lists beat 4k by +0.010 (title +0.019) for
+e5-small, and F1@all-kd-final-vkd2 (0.522 / 0.646) is the small model's candidate. Realistic
+loses with the parent in the 13.3k arms (−0.02): container headings ("Random Ideas",
+"Long-Term Goals") pull their tasks onto an icon of the heading (f1-dual-encoder.md "The
+parent heading on Realistic"); D1 tests a label-free fix (`--bucket-p`, the -bk arms).
 
 **After round 6: a second stage** that reorders the big model's top 10 (a cross-encoder or
 late interaction): [reranker-plan.md](reranker-plan.md).
@@ -425,8 +438,9 @@ Data and labels:
 - **Minimal pairs:** an LLM edits a task so the right icon changes ("Call the plumber about
   the sink" → "Email the plumber …"), labelled by the judge or the teacher; teaches what
   matters in a title.
-- **Parent-heading noise:** drop, swap or add a misleading parent; Realistic loses with the
-  parent in every run.
+- **Parent-heading noise:** drop, swap or add a misleading parent. Container headings are
+  in test (round 6c D1, `--bucket-p`); swapped headings are the next step if that helps
+  (f1-dual-encoder.md "The parent heading on Realistic").
 - **Query noise on the fly** (no LLM): typos, lowercase, dropped diacritics, token dropout.
 - **Pool translations into more languages** where step 2's rule says so.
 - ~~More active rounds if round 5 shows selection beats random~~: it did not (§6).
