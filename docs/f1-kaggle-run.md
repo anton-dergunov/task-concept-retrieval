@@ -29,9 +29,12 @@ f1-dual-encoder.md.
 - Start the session, then *Run All* straight away: the 12 h limit counts from the start.
 - Keep the tab open and the Mac awake until the last cell has run.
 - When the last cell is done, **stop the session** (*Stop Session* / power button): the GPU
-  hours keep counting while it idles.
-- An interactive session's `/kaggle/working` is lost when it ends unless persistence keeps
-  it (§4). The bucket (§5) makes this matter less: the last cell uploads everything.
+  hours keep counting while it idles. Or add the optional cell 5, `ks.end_session()`,
+  which ends the session itself once the uploads are checked (§3).
+- An interactive session's `/kaggle/working` is lost when it ends; persistence (§4) does
+  not bring back large files, so the bucket (§5) is what carries results and resumes.
+- Downloading from the *Output* pane in the browser is unreliable for large files (clicks
+  seem to do nothing; the download appears minutes later). Use the bucket.
 
 ## 3. The notebook
 
@@ -73,6 +76,11 @@ ks.run({0: ["--run <preset> --max-minutes 660 --state-at pause"], 1: ["--run <pr
 ks.finish()
 ```
 
+```python
+# 5. Optional: check the uploads are in the bucket, then end the session (GPU hours stop)
+ks.end_session()
+```
+
 What each does:
 
 - `setup(tag, vlm_sets, min_free_gb=15)` stops at once if the data is the wrong version
@@ -90,13 +98,26 @@ What each does:
   uploads it to `gs://<bucket>/f1/<tag>/`, uploads each paused run's whole directory to
   `f1/paused/<run>.tar.zst` (with a record of its file sizes), and deletes the bucket's
   paused copy of any run that has now finished. It prints the Mac command.
+  Every upload is checked: the bucket's copy must have the local file's size and MD5.
+  With nothing new and nothing paused (e.g. rerun in a later session on what persistence
+  brought back) it uploads nothing, so it cannot overwrite an unfetched archive.
 - `restore(run)` uses the copy in `/kaggle/working` when persistence kept it and its file
   sizes match the bucket's record, otherwise downloads the bucket's copy.
+- `end_session()` runs only after `finish()` completed with the bucket and no queue is
+  running; it checks every upload is still in the bucket with its size, then stops the
+  Jupyter server (the kernel's parent). That ends the Kaggle session: the page shows "An
+  unknown error occurred…" and "Session Fatal"; close the dialog and reload the page. Check
+  *View Active Events* the first time that the session is gone. If a check fails it raises
+  and the session keeps running (stop it by hand). Tested 2026-12-04 on a CPU session:
+  the classic-Notebook JavaScript `IPython.notebook.session.delete()` fails in Kaggle's
+  JupyterLab (`IPython is not defined`), and SIGTERM to PID 1 (a `/bin/sh` that starts the
+  server) is ignored; stopping the server works because it is that shell's last command.
 
 **Testing a change to the helpers** on the Mac: `KS_INPUT`, `KS_WORK`, `KS_TMP` point
 them at a fake tree with `data/private/f1/f1_data_smoke` (plus `teacher/`, train_f1.py and
 kaggle_session.py) and `--run smoke --smoke` queues; `scripts/f1_bucket.py test` runs
-`finish` and `restore` against the real bucket.
+`finish`, `restore`, `end_session(dry_run=True)` and the nothing-new guard against the
+real bucket.
 
 ## 4. Persistence (Files only)
 
@@ -119,9 +140,20 @@ the *Output* pane. With the bucket, there is no need.
 4. Start the session again (still CPU) and run `!cat /kaggle/working/persist_test.txt`.
    The date from step 2 means persistence works.
 
-Then set the accelerator back to GPU T4 ×2 (keep Files only). Not yet known: whether files
-survive a session that hits the 12 h limit rather than being stopped, and an accelerator
-change. A run's first session answers that (setup prints what it found).
+Then set the accelerator back to GPU T4 ×2 (keep Files only).
+
+**What it kept after session D1 (2026-12-04): not the large files.** D1 was stopped by
+hand after `finish()`. The next start (CPU, then GPU) brought back 323 MiB of
+`/kaggle/working`: the runs' small files (done.json, train_log, config, tokenizer,
+icon_matrix.npz) and the logs, but not the 1.98 GB `f1_runs.tar.zst`, not the weights in
+`runs/*/best/`, and not the paused run's `last/state.pt`. So persistence cannot carry a
+resume or a run's results: the bucket does both. The accelerator makes no difference: a
+start on CPU or GPU gets what the notebook's *last* session left. Rerunning `setup` +
+`finish()` on such a restored directory finds nothing new (every run with a done.json
+counts as an earlier session's); `finish()` now uploads nothing then (that rerun had
+uploaded a 91 MB archive of logs over `f1/6c-D1/`, harmless only because D1 was already
+fetched). A session ended by `end_session()` ends as "Fatal", which may skip persistence
+altogether; nothing depends on it.
 
 ## 5. The bucket
 

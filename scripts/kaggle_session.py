@@ -9,6 +9,7 @@ Shipped in the data tarball beside train_f1.py (scripts/f1_data.py `pack`). A se
     ks.restore("F1-all-large-para-all3k-vkd2")   # only for a resume
     ks.run({0: ["--run A --max-minutes 660 --state-at pause"], 1: ["--run B,C"]})
     ks.finish()                            # package, upload to the bucket, print the Mac command
+    ks.end_session()                       # optional: check the uploads, then end the session
 
 The bucket (docs/f1-kaggle-run.md "The bucket") is gs://<project>-tcr-batch, the project
 taken from a service-account key stored as the Kaggle secret GCS_KEY. Its objects:
@@ -16,7 +17,12 @@ f1/<tag>/f1_runs.tar.zst (finished runs, fetched on the Mac with scripts/f1_buck
 f1/paused/<run>.tar.zst + .json (a paused run's directory and its file sizes, for the next
 session's restore). Without the secret everything still works, but the archive must be
 downloaded from the notebook before the session ends, and a paused run survives only in
-/kaggle/working (Kaggle's "Files only" persistence).
+/kaggle/working (Kaggle's "Files only" persistence), which in practice does not bring back
+large files (docs/f1-kaggle-run.md "Persistence"): with the bucket, nothing depends on it.
+
+end_session() stops the Jupyter server (the kernel's parent), which ends the Kaggle session
+and its GPU hours; the browser then shows an error dialog and "Session Fatal" (reload the
+page). It runs only after finish() has uploaded and verified everything.
 
 KS_INPUT, KS_WORK, KS_TMP override the Kaggle paths (tests on the Mac). Stdlib only, plus
 google-cloud-storage for the bucket (preinstalled on Kaggle).
@@ -24,10 +30,12 @@ google-cloud-storage for the bucket (preinstalled on Kaggle).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -43,7 +51,8 @@ TRAIN = DATA_DIR / "train_f1.py"
 SECRET = "GCS_KEY"
 ARCHIVE = "f1_runs.tar.zst"
 
-S = {"tag": None, "old": set(), "bucket": None, "jobs": [], "restored": set()}
+S = {"tag": None, "old": set(), "bucket": None, "jobs": [], "restored": set(),
+     "uploaded": {}, "finished": False}
 
 
 def log(msg: str) -> None:
@@ -156,14 +165,30 @@ def _connect():
     return b
 
 
+def _md5(path: Path) -> str:
+    """Base64 MD5, as GCS reports it in blob.md5_hash."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    return base64.b64encode(h.digest()).decode()
+
+
 def _upload(path: Path, name: str) -> None:
+    """Upload, then check the bucket's copy has the local file's size and MD5."""
+    size, md5 = path.stat().st_size, _md5(path)
     blob = S["bucket"].blob(name)
     blob.chunk_size = 64 * 1024 * 1024                   # resumable, retried per chunk
     t = time.time()
     blob.upload_from_filename(str(path), timeout=600)
-    mb = path.stat().st_size / 1e6
-    log(f"uploaded {path.name} ({mb:,.0f} MB, {mb / max(time.time() - t, 1e-3):.0f} MB/s) "
-        f"-> gs://{S['bucket'].name}/{name}")
+    blob.reload()
+    assert (blob.size, blob.md5_hash) == (size, md5), (
+        f"gs://{S['bucket'].name}/{name}: the bucket's copy differs (size {blob.size} vs {size}, "
+        f"md5 {blob.md5_hash} vs {md5})")
+    S["uploaded"][name] = size
+    mb = size / 1e6
+    log(f"uploaded {path.name} ({mb:,.0f} MB, {mb / max(time.time() - t, 1e-3):.0f} MB/s, "
+        f"md5 checked) -> gs://{S['bucket'].name}/{name}")
 
 
 # --- resume --------------------------------------------------------------------------
@@ -276,11 +301,16 @@ def finish() -> None:
     items = [f"runs/{n}" for n in new] + [i for i in ("runs/teacher", "gpu0.log", "gpu1.log")
                                           if (WORK / i).exists()]
     log(f"finished this session: {new}")
+    paused = _paused()
+    if not new and not paused:
+        # e.g. finish() rerun after persistence brought back an earlier session's runs:
+        # an archive of logs only would overwrite this tag's real one if not yet fetched
+        log("nothing new and nothing paused: not packaging or uploading anything")
+        return
     arch = WORK / ARCHIVE
     sh(f"tar -cf - --exclude='*/last/*' {' '.join(items)} | zstd -3 -T0 -q -f -o {ARCHIVE}", cwd=WORK)
     log(f"{arch} {arch.stat().st_size / 1e9:.2f} GB")
     b = S["bucket"]
-    paused = _paused()
     if b is None:
         log(f"no bucket: download {ARCHIVE} from the notebook's Output pane now"
             + (f"; paused runs {paused} survive only in /kaggle/working (persistence)" if paused else ""))
@@ -299,6 +329,49 @@ def finish() -> None:
             if blob.exists():
                 blob.delete()
                 log(f"deleted gs://{b.name}/f1/paused/{name}.{ext} (the run has finished)")
+    S["finished"] = True
     log(f"DONE. On the Mac: .venv/bin/python scripts/f1_bucket.py fetch {S['tag']}")
     if paused:
         log(f"paused, resumable next session: {paused}")
+
+
+def _server_pid() -> int:
+    """The Jupyter server's PID: the kernel's parent on Kaggle, else any jupyter-server."""
+    def cmd(pid) -> bytes:
+        try:
+            return Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return b""
+    if b"jupyter" in cmd(os.getppid()):
+        return os.getppid()
+    for d in Path("/proc").glob("[0-9]*"):
+        if b"jupyter-server" in cmd(d.name) or b"jupyter-notebook" in cmd(d.name):
+            return int(d.name)
+    raise RuntimeError("no Jupyter server process found")
+
+
+def end_session(dry_run: bool = False) -> None:
+    """End the Kaggle session (and its GPU hours) once finish() has uploaded everything:
+    re-checks every upload in the bucket, then stops the Jupyter server. The page then
+    shows an error dialog and "Session Fatal"; reload it. Refuses (and leaves the session
+    running) if anything is missing."""
+    assert S["finished"], "finish() has not completed with the bucket: NOT ending the session"
+    assert not any(p.poll() is None for _, p in S["jobs"]), "queues still running: NOT ending"
+    b = S["bucket"]
+    for name, size in S["uploaded"].items():
+        blob = b.get_blob(name)
+        assert blob is not None and blob.size == size, (
+            f"gs://{b.name}/{name} missing or changed: NOT ending the session")
+        log(f"in the bucket: {name} ({size / 1e9:.2f} GB)")
+    if dry_run:
+        try:
+            log(f"dry run: would stop the Jupyter server (pid {_server_pid()})")
+        except (RuntimeError, OSError) as e:             # not on Kaggle (the Mac has no /proc)
+            log(f"dry run: checks passed; {e}")
+        return
+    pid = _server_pid()
+    log(f"all uploads are in the bucket; ending the session (stopping pid {pid}). "
+        "Reload the page afterwards; check View Active Events once that it is gone")
+    sys.stdout.flush()
+    time.sleep(2)                                        # let the message reach the browser
+    os.kill(pid, signal.SIGTERM)

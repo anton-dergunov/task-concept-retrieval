@@ -113,8 +113,9 @@ def setup() -> None:
 
 
 def selftest() -> None:
-    """kaggle_session.finish() and restore() against the bucket with the Kaggle key, on a
-    fake finished run and a fake paused run of a few MB: the notebook's code path, minus GPUs."""
+    """kaggle_session.finish(), restore() and end_session(dry_run=True) against the bucket
+    with the Kaggle key, on a fake finished run and a fake paused run of a few MB: the
+    notebook's code path, minus GPUs."""
     import shutil
     import kaggle_session as ks
     from kaggle_session import bucket_from_key
@@ -133,15 +134,28 @@ def selftest() -> None:
     (done / "best" / "model.safetensors").write_bytes(os.urandom(1_000_000))
     (done / "done.json").write_text("{}")
     (done / "train_log.jsonl").write_text("{}\n")
-    ks.S.update(tag="_test", bucket=b, old=set(), jobs=[], restored=set())
+    ks.S.update(tag="_test", bucket=b, old=set(), jobs=[], restored=set(), uploaded={},
+                finished=False)
     try:
-        ks.finish()
+        try:
+            ks.end_session(dry_run=True)
+            raise RuntimeError("end_session ran before finish()")
+        except AssertionError:
+            print("self-test: end_session refuses before finish()")
+        ks.finish()                                # uploads with an MD5 check
+        ks.end_session(dry_run=True)
         want = ks._sizes(paused)
         shutil.rmtree(paused)
         ks.restore("_test-paused")                 # from the bucket
         assert ks._sizes(paused) == want, "restored files differ"
         ks.restore("_test-paused")                 # now from /kaggle/working, checked against the record
-        print("self-test passed: archive upload, paused-run upload and both restore paths")
+        b.blob("f1/_test/f1_runs.tar.zst").delete()
+        shutil.rmtree(paused)
+        ks.S.update(old={"_test-done"}, uploaded={}, finished=False)
+        ks.finish()                                # nothing new, nothing paused
+        assert not b.blob("f1/_test/f1_runs.tar.zst").exists(), "finish() uploaded with nothing new"
+        print("self-test passed: archive upload, paused-run upload, both restore paths, "
+              "end_session's checks and the nothing-new guard")
     finally:
         for name in ("f1/_test/f1_runs.tar.zst", "f1/paused/_test-paused.tar.zst",
                      "f1/paused/_test-paused.json"):

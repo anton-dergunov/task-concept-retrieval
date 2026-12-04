@@ -90,6 +90,10 @@ ks.finish()
 Then stop the session (*Stop Session*, or the power button): the GPU hours count until
 then. Nothing needs downloading in the browser.
 
+*Done 2026-12-04, fetched and imported. Persistence did not keep the paused run's
+`last/state.pt` (nor any large file: [f1-kaggle-run.md](f1-kaggle-run.md) §4), so D2
+restores it from the bucket (4.5 GB, `f1/paused/`).*
+
 If you interrupt cell 2, training goes on in the background: `ks.watch()` waits again,
 `ks.stop()` ends it.
 
@@ -98,7 +102,7 @@ If you interrupt cell 2, training goes on in the background: `ks.watch()` waits 
 **Inputs and settings:** the same notebook, the same dataset version, the same settings.
 
 ```python
-# 1. Setup (persistence brings back D1's /kaggle/working)
+# 1. Setup (persistence brings back D1's small files only)
 import sys
 from pathlib import Path
 sys.path.insert(0, str(next(Path("/kaggle/input").rglob("kaggle_session.py")).parent))
@@ -121,12 +125,36 @@ ks.run({0: ["--run F1@all-large-para-all3k-vkd2 --max-minutes 200 --state-at pau
 ks.finish()
 ```
 
-**Check:** cell 1 says `/kaggle/working already holds (persistence): … paused
-['F1-all-large-para-all3k-vkd2']` if persistence worked (write down whether it did; it
-answers the persistence question). Cell 2 says `resume state found in /kaggle/working`
-or `restored from the bucket`. After 5 min gpu0.log has `resumed at step 31xx`. Cell 4:
-`finished this session: ['F1-all-large-para-all3k-vkd2']`, the upload, and the paused copy
-deleted from the bucket.
+```python
+# 5. Optional: check the bucket holds this session's uploads, then end the session.
+# (The dataset's kaggle_session.py predates ks.end_session(), so this cell does it inline.)
+# Afterwards the page shows "An unknown error occurred" and "Session Fatal": reload it.
+import base64, hashlib, os, signal, time
+def md5(p):
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for c in iter(lambda: f.read(1 << 24), b""): h.update(c)
+    return base64.b64encode(h.digest()).decode()
+b, arch = ks.S["bucket"], ks.WORK / ks.ARCHIVE
+blob = b.get_blob(f"f1/{ks.S['tag']}/{ks.ARCHIVE}")
+assert blob is not None and blob.size == arch.stat().st_size and blob.md5_hash == md5(arch), \
+    "the bucket's copy is missing or differs: NOT ending the session"
+for n in ks._paused():
+    assert b.blob(f"f1/paused/{n}.tar.zst").exists(), f"{n} is not in the bucket: NOT ending the session"
+srv = os.getppid()
+assert b"jupyter" in open(f"/proc/{srv}/cmdline", "rb").read(), "parent is not the Jupyter server: NOT ending"
+ks.log(f"gs://{b.name}/{blob.name} ({blob.size / 1e9:.2f} GB) matches; ending the session")
+time.sleep(2)
+os.kill(srv, signal.SIGTERM)
+```
+
+**Check:** cell 1 says `/kaggle/working already holds (persistence): finished [...]`
+(D1's six runs, small files only) and `paused []`. Cell 2 says `restored from the bucket`
+(a 4.5 GB download, about a minute). After 5 min gpu0.log has `resumed at step 31xx`.
+Cell 4: `finished this session: ['F1-all-large-para-all3k-vkd2']`, the upload, and the
+paused copy deleted from the bucket. With cell 5: its `matches; ending the session` line,
+then the error dialog; reload the page and check *View Active Events* that the session is
+gone (the first real use of this way to stop). Without cell 5, stop the session by hand.
 
 ## On the Mac, after each session
 
@@ -153,3 +181,9 @@ nice -n 15 .venv/bin/python scripts/silver_paired.py F1@all-large-para-all3k-vkd
 `fetch` downloads to `~/Downloads/f1_runs-<tag>.tar.zst`, imports it and deletes the
 bucket's copy. Without the bucket: download `f1_runs.tar.zst` from the notebook and run
 `.venv/bin/python scripts/f1_data.py import ~/Downloads/f1_runs.tar.zst` instead.
+
+## Prompt for the next Claude Code session (after D2 is fetched)
+
+```
+Read CLAUDE.md, docs/next-data-and-distillation.md and docs/kaggle-next-session.md. Round 6c's sessions D1 and D2 are fetched from the bucket (or imported). Score them with the Mac commands in kaggle-next-session.md, compare each new run with its reference (paired ΔnDCG@5 with interval, hit@1 wins/losses, Personal separately), answer the -bk question with parent_effect.py, write the results into f1-dual-encoder.md and next-data-and-distillation.md, and record whether cell 5 ended the session (Active Events). Then say whether to start a new Kaggle session; if yes, follow the kaggle-give-complete-cells memory: all steps and complete cells in the final message.
+```
