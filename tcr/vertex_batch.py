@@ -58,7 +58,12 @@ def gcloud(*args, check=True):
     flags = gcp.gcloud_flags()
     for a in args:
         gcp.check_gs(str(a))
-    return subprocess.run(["gcloud", *args, *flags], capture_output=True, text=True, check=check)
+    r = subprocess.run(["gcloud", *args, *flags], capture_output=True, text=True, check=False)
+    if check and r.returncode != 0:            # capture_output hides gcloud's message: show it
+        print(f"gcloud {' '.join(map(str, args))} failed ({r.returncode}):\n{r.stderr.strip()}",
+              file=sys.stderr)
+        r.check_returncode()
+    return r
 
 
 # --- requests and responses ----------------------------------------------------------
