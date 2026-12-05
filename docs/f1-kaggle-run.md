@@ -112,6 +112,9 @@ What each does:
   the classic-Notebook JavaScript `IPython.notebook.session.delete()` fails in Kaggle's
   JupyterLab (`IPython is not defined`), and SIGTERM to PID 1 (a `/bin/sh` that starts the
   server) is ignored; stopping the server works because it is that shell's last command.
+  **First real use, session D2 (2026-12-04): it worked.** Cell 5 (the same checks inline)
+  printed its `matches; ending the session` line, the page showed the error dialog, and
+  after a reload *View Active Events* no longer listed the session.
 
 **Testing a change to the helpers** on the Mac: `KS_INPUT`, `KS_WORK`, `KS_TMP` point
 them at a fake tree with `data/private/f1/f1_data_smoke` (plus `teacher/`, train_f1.py and

@@ -156,6 +156,11 @@ paused copy deleted from the bucket. With cell 5: its `matches; ending the sessi
 then the error dialog; reload the page and check *View Active Events* that the session is
 gone (the first real use of this way to stop). Without cell 5, stop the session by hand.
 
+*Done 2026-12-04, fetched and imported (finished at step 3,500 in 107 min). Cell 5 ended
+the session: Active Events was empty after the reload. Both sessions are scored in
+[f1-dual-encoder.md](f1-dual-encoder.md) "Round 6c sessions D1/D2"; no session is
+prepared after them.*
+
 ## On the Mac, after each session
 
 D1 (the Flash A/B and the -bk arms):
@@ -181,9 +186,3 @@ nice -n 15 .venv/bin/python scripts/silver_paired.py F1@all-large-para-all3k-vkd
 `fetch` downloads to `~/Downloads/f1_runs-<tag>.tar.zst`, imports it and deletes the
 bucket's copy. Without the bucket: download `f1_runs.tar.zst` from the notebook and run
 `.venv/bin/python scripts/f1_data.py import ~/Downloads/f1_runs.tar.zst` instead.
-
-## Prompt for the next Claude Code session (after D2 is fetched)
-
-```
-Read CLAUDE.md, docs/next-data-and-distillation.md and docs/kaggle-next-session.md. Round 6c's sessions D1 and D2 are fetched from the bucket (or imported). Score them with the Mac commands in kaggle-next-session.md, compare each new run with its reference (paired ΔnDCG@5 with interval, hit@1 wins/losses, Personal separately), answer the -bk question with parent_effect.py, write the results into f1-dual-encoder.md and next-data-and-distillation.md, and record whether cell 5 ended the session (Active Events). Then say whether to start a new Kaggle session; if yes, follow the kaggle-give-complete-cells memory: all steps and complete cells in the final message.
-```

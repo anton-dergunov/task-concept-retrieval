@@ -985,3 +985,83 @@ group's most common top-1. On Personal it moves 0.28–0.30 → 0.33 in every ru
   heading), or fusing the two views' scores at query time (two encodes per task: the big
   model's ~100 ms would double).
 
+
+### Round 6c sessions D1/D2: the big model with all lists, Flash vs Argon lists, container headings (ran 2026-12-03/04; silver 2026-12-04)
+
+[results/silver/2026-12-04.md](../results/silver/2026-12-04.md); paired ΔnDCG@5 on judge +
+g1–g6 with the bootstrap 95% interval (`silver_paired.py`), title / parent view; nDCG@5 and
+hit@1 on plain silver with the parent; held-out = validation nDCG@5 at the best step. D1 ran
+the Flash A/B and the `-bk` arms and paused the big run at 660 min; D2 restored it from the
+bucket and finished it (107 min, step 3,500).
+
+**The big model with all 13.3k lists:**
+
+| comparison | title | parent | Personal (t / p) | Realistic (t / p) | hit@1 wins / losses (parent) |
+|---|---:|---:|---:|---:|---:|
+| F1@all-large-para-all3k-vkd2 vs -vkd (13.3k vs 4k lists) | +0.017 [+0.012, +0.022] | +0.017 [+0.012, +0.022] | +0.014 / +0.010 | +0.003 / +0.019 | 196 / 144, p = 0.01 |
+| F1@all-large-para-all3k-vkd2 vs F1@all-large-para-all3k | +0.043 [+0.038, +0.050] | +0.040 [+0.035, +0.046] | +0.032 / +0.030 | +0.052 / +0.031 | 314 / 173, p < 0.001 |
+| F1@all-large-para-all3k-vkd2 vs F1@all-kd-final-vkd2 (big vs small) | +0.060 [+0.052, +0.068] | +0.061 [+0.054, +0.068] | +0.066 / +0.059 | +0.079 / +0.120 | 460 / 218, p < 0.001 |
+
+nDCG@5 / hit@1 with the parent: 0.569 / 0.705 (-vkd 0.556 / 0.693); held-out 0.6243 (-vkd
+0.607), the same as the lost run reached at step 3,144.
+
+- **More lists pay on e5-large as on e5-small:** +0.017 in both views (e5-small's clean test:
+  +0.019 / +0.010), with Personal +0.010 with the parent. The VLM's listwise term over all
+  lists now gives e5-large +0.040 over its recipe without it. **F1@all-large-para-all3k-vkd2
+  is the big model's candidate** (export only when asked).
+- **On e5-large, more lists did not hurt Realistic with the parent** (+0.019 against -vkd; the small
+  arms lost −0.023 and −0.025): `parent_effect.py` gives Realistic parent − title +0.019 nDCG@5,
+  +0.010 hit@1 (-vkd +0.004 / −0.016), collapse 0.33 → 0.37.
+
+**Flash against Argon lists at the 1k size** (1,000 judged EN tasks + the listwise term on
+1,424 MS-LaTTE lists from one or the other model; control F1@1k-vj without lists):
+
+| comparison | title | parent | Personal (t / p) | hit@1 wins / losses (parent) |
+|---|---:|---:|---:|---:|
+| F1@1k-kd-flash vs -kd-argon (seed 0) | +0.004 [+0.000, +0.007] | +0.004 [+0.001, +0.008] | +0.003 / +0.007 | 149 / 110, p = 0.02 |
+| F1@1k-kd-flash-s1 vs -kd-argon-s1 (seed 1) | +0.001 [−0.002, +0.005] | −0.000 [−0.004, +0.003] | +0.001 / +0.004 | 137 / 138, p = 1.00 |
+| seed 1 vs seed 0, Argon (the noise) | +0.004 [+0.001, +0.007] | +0.007 [+0.005, +0.010] | +0.002 / +0.008 | 138 / 91 |
+| seed 1 vs seed 0, Flash (the noise) | +0.001 [−0.002, +0.004] | +0.003 [+0.000, +0.005] | +0.001 / +0.005 | 103 / 96 |
+| F1@1k-kd-argon vs F1@1k-vj | +0.007 [+0.003, +0.011] | +0.010 [+0.005, +0.014] | −0.002 / −0.004 | 177 / 173 |
+| F1@1k-kd-flash vs F1@1k-vj | +0.011 [+0.007, +0.015] | +0.014 [+0.010, +0.018] | +0.000 / +0.002 | 202 / 159, p = 0.03 |
+
+nDCG@5 with the parent: Argon 0.341 / 0.347 (seeds 0 / 1), Flash 0.344 / 0.347, F1@1k-vj
+0.331; held-out 0.322 / 0.322 against 0.324 / 0.323 (vj 0.310).
+
+- **Flash's lists train as well as Argon's:** the difference (+0.004 at seed 0, 0.000 at
+  seed 1) is no larger than the change of seed within one source (up to +0.007). Flash on
+  Flex costs $0.0022 per task, against $0.0063 for Argon before its price doubled, and its
+  reranking reached 80% of Argon's gain over the first stage (argon-experiments.md
+  "Batch 3"). So any further VLM lists can come from Flash; its grades are more generous,
+  but only the order is used.
+- At this size the 1,424 lists add +0.007 to +0.014 over no lists, almost all outside
+  Personal (Personal −0.004 to +0.002): MS-LaTTE lists teach MS-LaTTE-like text first.
+
+**Container headings (`-bk`, `--bucket-p 0.2`):**
+
+| comparison | title | parent | Personal (t / p) | Realistic (t / p) | hit@1 wins / losses (parent) |
+|---|---:|---:|---:|---:|---:|
+| F1@all-lr-para-all3k-vkd2-bk vs -vkd2 | +0.004 [−0.000, +0.009] | +0.004 [−0.000, +0.008] | +0.007 / +0.004 | +0.002 / +0.017 | 165 / 185, p = 0.31 |
+| F1@all-kd-final-vkd2-bk vs -vkd2 | −0.003 [−0.006, +0.000] | −0.000 [−0.003, +0.003] | −0.004 / −0.001 | −0.001 / +0.006 | 123 / 124, p = 1.00 |
+
+`parent_effect.py` (rows to add to the table above):
+
+| method | Δ parent − title, Personal | Realistic | Realistic hit@1 | collapse, Realistic (title → parent) | top-1s differ: title / parent better (Realistic) |
+|---|---:|---:|---:|---:|---:|
+| F1@all-lr-para-all3k-vkd2-bk | +0.040 | −0.015 | −0.073 | 0.32 → 0.42 | 73 / 50 |
+| F1@all-kd-final-vkd2-bk | +0.039 | −0.015 | −0.044 | 0.33 → 0.38 | 66 / 46 |
+
+- **The content-free headings do not fix Realistic.** Its parent view is still below its
+  title view (−0.015 in both arms, from −0.029 and −0.022), the collapse falls by only
+  0.03, and hit@1 with the parent gets worse in the -lr arm. Overall nothing changes (both
+  intervals hold zero), and nothing is lost elsewhere. The small candidate stays
+  F1@all-kd-final-vkd2 (identical with the parent, 0.522 / 0.646).
+- **Why:** the failing headings are not the empty ones the buckets imitate (inbox, someday),
+  but topics in their wording that say nothing of the task: "Long-Term Goals" still sends
+  "Save for extended travel period" to mountain_flag, and "Expense Tracking" sends "Create
+  simple monthly review template" to addchart. A bucket teaches the model to ignore a word
+  that never names an icon; these headings do name one.
+- **Next for the heading** (label-free, small model first): a misleading-parent augmentation,
+  in which another task's heading, a real topic, goes before a share of the title-form rows
+  with the labels unchanged. That teaches "a heading may be off-topic", not "this word is
+  empty". The e5-large model needs it least (+0.019 on Realistic already).

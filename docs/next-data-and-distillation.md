@@ -8,6 +8,13 @@ guides: [f1-kaggle-run.md](f1-kaggle-run.md) (training) and
 
 ## Where things stand (2026-11-22)
 
+**2026-12-04:** round 6c is done and scored (f1-dual-encoder.md "Round 6c sessions D1/D2").
+All 13.3k VLM lists lift e5-large by +0.017 over 4k (Personal +0.010). Flash's lists train as
+well as Argon's (the gap is within seed noise), so any further lists can come from Flash. The
+content-free headings (`-bk`) do not fix the parent heading on Realistic (−0.015 instead of
+−0.02); a misleading-parent augmentation is next. Best on silver (with the parent): big
+**F1@all-large-para-all3k-vkd2** 0.569 / 0.705, small F1@all-kd-final-vkd2 0.522 / 0.646.
+
 **2026-12-03:** round 6c session C scored (§7 "Kaggle round 6c"): the VLM lists lift both
 models (+0.024 for e5-large, +0.029 for the small candidate). Sessions D1/D2 rerun the lost
 big run with all 13.3k lists and the Flash A/B ([kaggle-next-session.md](kaggle-next-session.md)).
@@ -401,6 +408,15 @@ e5-small, and F1@all-kd-final-vkd2 (0.522 / 0.646) is the small model's candidat
 loses with the parent in the 13.3k arms (−0.02): container headings ("Random Ideas",
 "Long-Term Goals") pull their tasks onto an icon of the heading (f1-dual-encoder.md "The
 parent heading on Realistic"); D1 tests a label-free fix (`--bucket-p`, the -bk arms).
+**Sessions D1/D2 (2026-12-03/04)** finished round 6c. D2 restored the paused big run from
+the bucket and was the first session ended by its own last cell (f1-kaggle-run.md §3).
+Results (f1-dual-encoder.md "Round 6c sessions D1/D2", silver 2026-12-04):
+F1@all-large-para-all3k-vkd2 leads -vkd by +0.017 in both views [+0.012, +0.022]
+(0.569 / 0.705 with the parent; held-out 0.624) and is the big model's candidate. Flash's
+1,424 lists against as many of Argon's at the 1k size: +0.004 and 0.000 at two seeds, within
+the seed noise. The `-bk` arms change nothing overall, and Realistic's parent view stays
+below its title view (−0.015). The failing headings are topics that name an icon ("Long-Term
+Goals"), not empty buckets. Round 6c used ~13 h of account 2's quota; ~4 h are left there.
 
 **After round 6: a second stage** that reorders the big model's top 10 (a cross-encoder or
 late interaction): [reranker-plan.md](reranker-plan.md).
@@ -438,9 +454,11 @@ Data and labels:
 - **Minimal pairs:** an LLM edits a task so the right icon changes ("Call the plumber about
   the sink" → "Email the plumber …"), labelled by the judge or the teacher; teaches what
   matters in a title.
-- **Parent-heading noise:** drop, swap or add a misleading parent. Container headings are
-  in test (round 6c D1, `--bucket-p`); swapped headings are the next step if that helps
-  (f1-dual-encoder.md "The parent heading on Realistic").
+- **Parent-heading noise:** drop, swap or add a misleading parent. Content-free container
+  headings (round 6c D1, `--bucket-p`) did not fix Realistic (−0.029 → −0.015 parent − title,
+  nothing overall). Next: swapped headings, where another task's real topic heading goes
+  before a share of the title-form rows with the labels unchanged (f1-dual-encoder.md
+  "Round 6c sessions D1/D2").
 - **Query noise on the fly** (no LLM): typos, lowercase, dropped diacritics, token dropout.
 - **Pool translations into more languages** where step 2's rule says so.
 - ~~More active rounds if round 5 shows selection beats random~~: it did not (§6).

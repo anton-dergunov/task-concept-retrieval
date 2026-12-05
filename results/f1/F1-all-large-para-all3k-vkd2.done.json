@@ -1,0 +1,143 @@
+{
+ "run": "F1@all-large-para-all3k-vkd2",
+ "pool_tasks": 11884,
+ "holdout_icons": 139,
+ "distill_rows": 0,
+ "teacher": "F1-all-large-all3k",
+ "para_dropped": 6908,
+ "mp_rows": 0,
+ "mp_pairs": 0,
+ "adv_rows": 0,
+ "vlm_list_rows": 15283,
+ "vlm_graded_rows": 0,
+ "steps": 3500,
+ "steps_per_epoch": 875,
+ "base": {
+  "all": {
+   "n": 2928,
+   "ndcg5": 0.2216,
+   "hit1": 0.3094
+  },
+  "en": {
+   "n": 983,
+   "ndcg5": 0.258,
+   "hit1": 0.3611
+  },
+  "es+ru": {
+   "n": 1945,
+   "ndcg5": 0.2032,
+   "hit1": 0.2833
+  },
+  "pool-synth": {
+   "n": 2007,
+   "ndcg5": 0.1901,
+   "hit1": 0.2606
+  },
+  "pool-mslatte": {
+   "n": 921,
+   "ndcg5": 0.2902,
+   "hit1": 0.4159
+  },
+  "unseen_icon_recall10": {
+   "n": 368,
+   "value": 0.4022
+  }
+ },
+ "best": {
+  "step": 3500,
+  "all": {
+   "n": 2928,
+   "ndcg5": 0.6243,
+   "hit1": 0.7544
+  },
+  "en": {
+   "n": 983,
+   "ndcg5": 0.6416,
+   "hit1": 0.7762
+  },
+  "es+ru": {
+   "n": 1945,
+   "ndcg5": 0.6156,
+   "hit1": 0.7434
+  },
+  "pool-synth": {
+   "n": 2007,
+   "ndcg5": 0.6224,
+   "hit1": 0.7474
+  },
+  "pool-mslatte": {
+   "n": 921,
+   "ndcg5": 0.6286,
+   "hit1": 0.7698
+  },
+  "unseen_icon_recall10": {
+   "n": 368,
+   "value": 0.7228
+  }
+ },
+ "checkpointing": false,
+ "train_minutes": 107.0,
+ "args": {
+  "plan": null,
+  "run": "F1@all-large-para-all3k-vkd2",
+  "probe": false,
+  "score": null,
+  "pool_tasks": null,
+  "no_holdout": false,
+  "model": "intfloat/multilingual-e5-large",
+  "bank_negs": false,
+  "bank_refresh": 100,
+  "teacher": [
+   "F1@all-large-all3k"
+  ],
+  "kd_weight": 0.0,
+  "kd_temp": 1.0,
+  "distill_sources": [],
+  "distill_per_epoch": 0,
+  "para": "graded",
+  "mp": null,
+  "pair_weight": 0.0,
+  "adv": false,
+  "vlm_rows": [],
+  "vlm_only": null,
+  "vlm_n": null,
+  "vlm_kd": [
+   "train",
+   "cand",
+   "cand2"
+  ],
+  "vlm_kd_src": null,
+  "vlm_kd_n": null,
+  "vlm_weight": 0.5,
+  "vlm_k": 5,
+  "train_langs": null,
+  "pool_langs": [],
+  "sel": {
+   "active": null,
+   "random": null
+  },
+  "sel_only": false,
+  "epochs": 4,
+  "batch": 128,
+  "lr": 2e-05,
+  "scale": 20.0,
+  "i2q_weight": 0.3,
+  "free_per_epoch": 25000,
+  "parent_p": 0.5,
+  "bucket_p": 0.0,
+  "max_passage_len": 256,
+  "evals_per_epoch": 2,
+  "patience": 3,
+  "train_embeddings": false,
+  "checkpointing": "auto",
+  "chunk_tokens": 2048,
+  "device": "auto",
+  "threads": 4,
+  "seed": 0,
+  "max_steps": 0,
+  "max_minutes": 200.0,
+  "state_at": "pause",
+  "smoke": false,
+  "teacher_used": "F1-all-large-all3k"
+ }
+}
