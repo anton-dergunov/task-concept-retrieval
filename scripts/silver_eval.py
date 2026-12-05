@@ -6,7 +6,7 @@ tcr/silver.py).
     python scripts/silver_eval.py [--methods B0,B1,M1,M2,M3] [--versions v1,v2]
                                   [--datasets personal,...] [--ref M3.v2] [--no-parent]
                                   [--with latest|TAG,...|none] [--fresh] [--tag TAG]
-                                  [--extra-grades NAME]
+                                  [--extra-grades NAME] [--parent-fuse mean,p0.3,max]
 
 `--datasets xling` scores the translated eval set (tcr.silver XLING_*: one virtual set
 per language plus xling-src, the same tasks in their original language), written to
@@ -18,6 +18,11 @@ first the output tag's own, then --with (default: the most recent other tag with
 rankings for the datasets scored now), each
 rescored against the current gold. So `--methods F1 --versions v2` adds F1 next to every
 earlier method, with Δ vs --ref, instead of replacing the table. --fresh: no merging.
+
+`--parent-fuse` (f1-dual-encoder.md "Query-time fusion"): for methods scored with the
+parent, also views that combine the title view's and the parent view's scores over all
+icons (two encodes per task with a parent): mean, p<w> (weight w on the parent view) and
+max, stored as <method>.v2+pfuse-<spec>.
 
 Metrics per method and dataset (dev tasks only; judge-dev and test never):
   ndcg5        graded nDCG@5 (gain = the judge's grade 3 / 2 / 1)
@@ -44,12 +49,15 @@ import time
 from datetime import date
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tcr import config, silver  # noqa: E402
 from tcr.data import glyph_hashes, load_icons, rejected_names  # noqa: E402
 from tcr.datasets import load, read_jsonl, split_of  # noqa: E402
 from tcr.methods import build_method  # noqa: E402
+from tcr.methods.base import Matcher, standardized_confidence  # noqa: E402
 from tcr.org_tasks import query_text  # noqa: E402
 
 OUT_DIR = config.RESULTS_DIR / "silver"
@@ -74,6 +82,9 @@ def run(args) -> dict:
         print(f"{d}: {len(tasks[d])} dev tasks with judge labels", file=sys.stderr)
     per_task: dict = {}       # label -> dataset -> task_id -> metrics
     ranked_out: dict = {}     # label -> dataset -> task_id -> {"top", "scores", "signal"}
+    fuse = [f for f in (args.parent_fuse or "").split(",") if f]
+    for f in fuse:
+        fuse_scores(f, np.zeros(1), np.zeros(1))      # a bad spec stops before any encoding
     for ver in args.versions.split(","):
         icons = load_icons(version=ver)
         for key in args.methods.split(","):
@@ -85,6 +96,12 @@ def run(args) -> dict:
             if hasattr(m, "prepare"):      # batch-encode every query once (I1's text towers)
                 m.prepare([query_text(t["title"], parents=(t.get("parents") or []) if p else ())
                            for _, p in views for d in datasets for t in tasks[d]])
+            if fuse and len(views) == 2:
+                if type(m).rank_and_signal is not Matcher.rank_and_signal:
+                    raise SystemExit(f"--parent-fuse: {key} does not rank from full_scores")
+                score_fused(m, key, ver, fuse, datasets, tasks, golds, per_task, ranked_out)
+                print(f"{key}.{ver}: {time.time() - t0:.0f} s", file=sys.stderr)
+                continue
             for view, with_parent in views:
                 label = f"{key}.{ver}" + ("+parent" if with_parent else "")
                 for d in datasets:     # +parent: tasks without one get the title alone
@@ -104,6 +121,44 @@ def run(args) -> dict:
     if not args.fresh:
         merge_stored(res, merge_tags(args, datasets), golds, tasks)
     return res
+
+
+def fuse_scores(spec: str, st: np.ndarray, sp: np.ndarray) -> np.ndarray:
+    """One --parent-fuse view from the title view's and the parent view's scores over all
+    icons: mean (0.5 / 0.5), p<w> (weight w on the parent view), max (elementwise)."""
+    if spec == "mean":
+        return 0.5 * (st + sp)
+    if spec == "max":
+        return np.maximum(st, sp)
+    if spec.startswith("p"):
+        w = float(spec[1:])
+        if 0 <= w <= 1:
+            return (1 - w) * st + w * sp
+    raise SystemExit(f"--parent-fuse: unknown view {spec!r} (mean, max, p<weight on the parent>)")
+
+
+def score_fused(m, key: str, ver: str, fuse: list, datasets: list, tasks: dict, golds: dict,
+                per_task: dict, ranked_out: dict) -> None:
+    """The title and parent views and the --parent-fuse views from one encode per view: the
+    two score vectors over all icons, ranked as Matcher.rank_and_signal ranks them. A task
+    without a parent has the title's scores in every view (as in +parent)."""
+    views = ["", "+parent"] + [f"+pfuse-{f}" for f in fuse]
+    for d in datasets:
+        out = {v: ({}, {}) for v in views}
+        for t in tasks[d]:
+            names, st = m.full_scores(query_text(t["title"]))
+            st = np.asarray(st, dtype=np.float32)
+            sp = (np.asarray(m.full_scores(query_text(t["title"], parents=t["parents"]))[1], dtype=np.float32)
+                  if t.get("parents") else st)
+            for v, s in zip(views, [st, sp] + [fuse_scores(f, st, sp) for f in fuse]):
+                order = np.argsort(-s)[:TOP_K]
+                top = [names[i] for i in order]
+                out[v][0][t["id"]] = silver.task_metrics(golds[d][t["id"]], top)
+                out[v][1][t["id"]] = {"top": top, "scores": [round(float(s[i]), 5) for i in order],
+                                      "signal": round(standardized_confidence(s), 4)}
+        for v, (pt, ro) in out.items():
+            per_task.setdefault(f"{key}.{ver}{v}", {})[d] = pt
+            ranked_out.setdefault(f"{key}.{ver}{v}", {})[d] = ro
 
 
 def expand_datasets(spec: str) -> list:
@@ -239,6 +294,9 @@ def main() -> None:
     ap.add_argument("--datasets", default=",".join(silver.EVAL_RUNS))
     ap.add_argument("--ref", default="M3.v2")
     ap.add_argument("--no-parent", action="store_true", help="skip the +parent query rows")
+    ap.add_argument("--parent-fuse", default="",
+                    help="also store views fusing the title and parent views' scores, e.g. "
+                         "mean,p0.3,p0.7,max (labels <method>.v2+pfuse-<spec>)")
     ap.add_argument("--tag", default=None, help="output file name (default: the date, "
                     "+ -xling for the translated set, + -extra with --extra-grades)")
     ap.add_argument("--extra-grades", default=None,

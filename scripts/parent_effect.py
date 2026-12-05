@@ -10,6 +10,8 @@ on judge + g1–g6 gold, over tasks that have a parent heading:
   group's most common top-1 (title vs parent view; higher with the parent = the heading
   pulls its tasks onto one icon);
 - where the two views' top-1s differ, how often the judge grades each one higher.
+`--view pfuse-mean` puts a stored fused view (silver_eval.py --parent-fuse) in place of the
+parent view: fused − title, its collapse and its top-1s.
 `--show N` lists N Realistic tasks whose top-1s differ (public text; never Personal).
 """
 
@@ -34,16 +36,18 @@ def main() -> None:
     ap.add_argument("--methods", required=True)
     ap.add_argument("--date", help="silver run date (default: the newest)")
     ap.add_argument("--show", type=int, default=0)
+    ap.add_argument("--view", default="parent", help="the view compared with the title view "
+                    "(parent, or a stored one such as pfuse-mean)")
     a = ap.parse_args()
     root = config.PRIVATE_DIR / "silver"
     run = root / (a.date or sorted(p.name for p in root.iterdir() if p.is_dir())[-1])
     golds = silver.with_extra({d: silver.eval_gold(d) for d in SETS}, EXTRA)
     tasks = {t["id"]: t for d in SETS for t in silver.eval_tasks(d)}
-    print(f"{run.name}; judge + {','.join(EXTRA)}; tasks with a parent heading")
+    print(f"{run.name}; judge + {','.join(EXTRA)}; tasks with a parent heading; {a.view} − title")
     print(f"{'method':32s} {'set':12s} {'n':>5s} {'ΔnDCG@5':>8s} {'Δhit@1':>7s}  collapse t→p   top-1 differs: title / parent better")
     for m in a.methods.split(","):
         views = []
-        for v in (".v2", ".v2+parent"):
+        for v in (".v2", f".v2+{a.view}"):
             with open(run / f"{m}{v}.jsonl") as f:
                 views.append({r["task_id"]: r for r in map(json.loads, f)})
         t, p = views

@@ -1065,3 +1065,71 @@ nDCG@5 with the parent: Argon 0.341 / 0.347 (seeds 0 / 1), Flash 0.344 / 0.347, 
   in which another task's heading, a real topic, goes before a share of the title-form rows
   with the labels unchanged. That teaches "a heading may be off-topic", not "this word is
   empty". The e5-large model needs it least (+0.019 on Realistic already).
+
+#### Query-time fusion of the two views (2026-12-05)
+
+`silver_eval.py --parent-fuse mean,p0.3,p0.7,max` scores each task with the title view and
+with the parent view of the same checkpoint and combines the two score vectors over all
+icons before ranking: mean, a weighted mean (p*w* = weight *w* on the parent view) or the
+elementwise max; tasks without a parent keep the title view. Stored as
+`<method>.v2+pfuse-<spec>` ([results/silver/2026-12-05.md](../results/silver/2026-12-05.md));
+`silver_paired.py --b-view parent` compares a fused view with the parent view of the same
+checkpoint. Judge + g1–g6, all dev tasks; Personal and Realistic with their own bootstrap
+95% intervals. The four settings were chosen on dev and are reported on dev, so the best
+of them is slightly optimistic; p0.7 and max agree.
+
+**Fused − parent view** (the view that ships now):
+
+| method | view | all | Personal | Realistic | hit@1 wins / losses |
+|---|---|---:|---:|---:|---:|
+| F1@all-kd-final-vkd2 | mean | +0.001 [−0.003, +0.004] | −0.009 [−0.015, −0.004] | +0.059 [+0.038, +0.080] | 99 / 91 |
+| | p0.3 | −0.004 [−0.009, +0.000] | −0.018 [−0.025, −0.011] | +0.052 [+0.028, +0.077] | 126 / 129 |
+| | **p0.7** | **+0.004 [+0.001, +0.006]** | −0.002 [−0.006, +0.002] | **+0.052 [+0.036, +0.069]** | 64 / 52 |
+| | max | +0.003 [+0.001, +0.006] | −0.001 [−0.004, +0.003] | +0.042 [+0.026, +0.059] | 42 / 26 |
+| F1@all-large-para-all3k-vkd2 | mean | −0.001 [−0.004, +0.002] | −0.006 [−0.011, −0.001] | +0.020 [+0.004, +0.037] | 65 / 68 |
+| | p0.3 | −0.005 [−0.009, −0.002] | −0.012 [−0.018, −0.006] | +0.013 [−0.007, +0.033] | 80 / 96 |
+| | **p0.7** | +0.001 [−0.002, +0.003] | −0.002 [−0.005, +0.002] | **+0.017 [+0.005, +0.029]** | 46 / 39 |
+| | max | +0.001 [−0.001, +0.003] | −0.001 [−0.004, +0.002] | +0.018 [+0.006, +0.029] | 24 / 23 |
+
+nDCG@5 / hit@1 on plain silver: kd-final-vkd2 0.522 / 0.646 (parent) → 0.526 / 0.649 (p0.7),
+0.527 / 0.649 (max); the big model 0.569 / 0.705 → 0.570 / 0.707 (p0.7), 0.571 / 0.705 (max).
+
+`parent_effect.py --view` (tasks with a parent; fused − title):
+
+| method | view | Personal | Realistic | Realistic hit@1 | collapse, Realistic (title → view) |
+|---|---|---:|---:|---:|---:|
+| F1@all-kd-final-vkd2 | parent | +0.035 | −0.022 | −0.054 | 0.31 → 0.41 |
+| | p0.7 | +0.033 | +0.031 | +0.019 | 0.31 → 0.37 |
+| | max | +0.035 | +0.020 | +0.003 | 0.31 → 0.35 |
+| | mean | +0.026 | +0.037 | +0.032 | 0.31 → 0.34 |
+| F1@all-large-para-all3k-vkd2 | parent | +0.029 | +0.019 | +0.010 | 0.33 → 0.37 |
+| | p0.7 | +0.027 | +0.036 | +0.019 | 0.33 → 0.37 |
+| | max | +0.028 | +0.036 | +0.041 | 0.33 → 0.36 |
+
+**Latency** (torch CPU, 4 threads, 100 Realistic tasks with a parent, the Mac at load ~3):
+
+| model | title only | two encodes in turn | one batch of two |
+|---|---:|---:|---:|
+| e5-small (kd-final-vkd2) | p50 9.8 / p95 11.8 ms | 18.5 / 23.5 (×1.9) | 10.3 / 12.8 (×1.05) |
+| e5-large (large-para-all3k-vkd2) | p50 104.5 / p95 160.0 ms | 207.4 / 289.4 (×2.0) | 107.7 / 161.6 (×1.03) |
+
+- **Fusion fixes Realistic without retraining.** For the small model, weight 0.7 on the
+  parent view turns Realistic's −0.022 (parent − title) into +0.031, +0.052 over the parent
+  view, while Personal stays where the parent view had it (−0.002, interval holds 0). The
+  big model gains +0.017 on Realistic the same way. The plain mean helps Realistic most but
+  costs Personal −0.006 to −0.009, whose headings are mostly topics; max and p0.7 keep
+  Personal and still take most of Realistic's gain.
+- **Why it works:** the title view stays in the score, so a heading can reorder the title's
+  candidates but rarely brings in an icon of its own: the collapse falls from 0.41 to
+  0.35–0.37.
+- **The cost is a second text in the same batch, not a second pass:** +3–5% wall time
+  (two encodes in turn would double it). On the big model that is ~110 ms per task with a
+  parent, inside the 200 ms budget; tasks without a parent need one encode. Using it in the
+  agenda needs the exported bundle to take the title and the parent separately (an export
+  change, only when asked).
+- **`--swap-p` (session E)** is built and smoke-tested (train_f1.py, presets
+  F1@all-lr-para-all3k-vkd2-sw and F1@all-kd-final-vkd2-sw, p = 0.2; `swap_parents.json`
+  in the data, 12,042 / 2,935 / 2,945 EN / ES / RU headings after dropping 253 equal to an
+  eval heading). 98% of random heading draws are already misleading (the heading's top icon
+  is no good icon of the row), so the `--swap-mode misleading` variant gets no arm. Whether
+  to run it now that fusion fixes Realistic: see next-data-and-distillation.md (2026-12-05).

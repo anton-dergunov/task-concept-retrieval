@@ -286,6 +286,22 @@ PLANS = {
                                     "distill_sources": ["distill-mslatte", "distill-cand"],
                                     "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5,
                                     "bucket_p": 0.2},
+        # Misleading parents (2026-12-05, f1-dual-encoder.md "Round 6c sessions D1/D2"): -bk
+        # did not fix Realistic, whose failing headings are real topics that name an icon
+        # ("Long-Term Goals" -> mountain_flag). These arms put another training row's real
+        # heading (same language; none equal to an eval heading: swap_parents.json) before 20%
+        # of the title-form rows, labels and teacher targets unchanged, so the model learns a
+        # heading may be off-topic. 98% of uniform draws are misleading already (the heading's
+        # top icon is no good icon of the row), so --swap-mode misleading gets no arm.
+        # Controls: -vkd2 and -bk.
+        "F1@all-lr-para-all3k-vkd2-sw": {**_CTRL6, "vlm_kd": ["train", "cand", "cand2"],
+                                         "vlm_weight": 0.5, "swap_p": 0.2},
+        "F1@all-kd-final-vkd2-sw": {"pool_tasks": None, "holdout": True, "lr": 5e-5, "epochs": 10,
+                                    "teacher": ["F1@all-large-e8"], "kd_weight": 1.0,
+                                    "sel": {"active": None, "random": None}, "para": "graded",
+                                    "distill_sources": ["distill-mslatte", "distill-cand"],
+                                    "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5,
+                                    "swap_p": 0.2},
     },
     # Round 6b's A/B of the labels themselves (short: F1@1k's recipe, ~20 min each), EN rows
     # only so the arms hold the same kind of rows: the 1,000 VLM-reranked judged training
@@ -504,6 +520,40 @@ class Data:
         top = set(int(x) for x in self.teacher.top(q["_i"], 0)[:k])
         return bool(top & {i for i, g in q["grades"].items() if g == 3})
 
+    def build_swap(self, root: Path, mode: str) -> str:
+        """--swap-p: the parent headings of this run's pool rows (one entry per row, so a draw
+        is frequency-weighted) that swap_parents.json allows, per language; for "misleading",
+        each heading's top icon (its rows' most common best-graded icon). Returns a log line
+        with the share of uniform draws that are already misleading (another rng)."""
+        p = root / "swap_parents.json"
+        if not p.exists():
+            raise SystemExit("--swap-p needs swap_parents.json in the data (scripts/f1_data.py repack)")
+        allowed = {l: set(v) for l, v in json.loads(p.read_text(encoding="utf-8"))["headings"].items()}
+        self.swap: dict = {}
+        best: dict = {}
+        for q in self.pool:
+            h = row_parent(q)
+            if h is None or h not in allowed.get(q["lang"], ()):
+                continue
+            self.swap.setdefault(q["lang"], []).append(h)
+            if q["grades"]:
+                top = max(q["grades"].values())
+                c = best.setdefault(h, {})
+                for i, g in q["grades"].items():
+                    if g == top and i not in self.held:
+                        c[i] = c.get(i, 0) + 1
+        self.swap_top = {h: max(c, key=lambda i: (c[i], -i)) for h, c in best.items() if c}
+        self.swap_mode = mode
+        if not self.swap.get("en"):
+            raise SystemExit("--swap-p: no allowed EN headings among this run's pool rows")
+        r = random.Random(0)
+        rows = [q for q in self.pool if good_icons(q)]
+        draws = [(q, r.choice(self.swap.get(q["lang"]) or self.swap["en"])) for q in r.choices(rows, k=20000)]
+        mis = sum(self.swap_top.get(h) not in good_icons(q) for q, h in draws) / len(draws)
+        return ("swap headings (rows / distinct): " + ", ".join(
+            f"{l} {len(v)} / {len(set(v))}" for l, v in sorted(self.swap.items()))
+            + f"; mode {mode}; {mis:.0%} of uniform draws are misleading")
+
     @staticmethod
     def _select_tasks(pool: list, n) -> set:
         """n train tasks, proportional per source, in a fixed hash order (all if None)."""
@@ -640,6 +690,37 @@ class Encoder:
         return torch.cat(out)
 
 
+def row_parent(q: dict) -> "str | None":
+    """The heading in a row's "Parent: title" form, or None (the same as f1_data.py's)."""
+    tp, t = q.get("text_parent"), q["text"]
+    return tp[:-len(t) - 2] if tp and tp.endswith(": " + t) else None
+
+
+def good_icons(q: dict) -> set:
+    """A row's good icons for --swap-mode misleading: grade >= 2, else the VLM list's top k."""
+    g = {i for i, x in q["grades"].items() if x >= 2}
+    if not g and q.get("vlm_list"):
+        g = set(q["vlm_list"][:q.get("vlm_k") or 5])
+    return g
+
+
+def swap_text(data: "Data", q: dict, rng: random.Random) -> str:
+    """The title after another row's heading (same language, else EN), never the row's own;
+    "misleading" redraws (up to 10 times) until the heading's top icon is no good icon here."""
+    hs = data.swap.get(q["lang"]) or data.swap["en"]
+    own = row_parent(q)
+    good = good_icons(q) if data.swap_mode == "misleading" else set()
+    h = None
+    for _ in range(10):
+        c = rng.choice(hs)
+        if c == own:
+            continue
+        h = c
+        if not good or data.swap_top.get(c) not in good:
+            break
+    return f"{h}: {q['text']}" if h else q["text"]
+
+
 # --- loss ----------------------------------------------------------------------------------
 
 def batch_loss(enc: Encoder, data: Data, rows: list, rng: random.Random, a, bank=None,
@@ -668,6 +749,9 @@ def batch_loss(enc: Encoder, data: Data, rows: list, rng: random.Random, a, bank
     if getattr(a, "bucket_p", 0) > 0:          # rng is drawn only here, so other runs are unchanged
         texts = [f"{rng.choice(BUCKETS.get(q['lang'], BUCKETS['en']))}: {t}"
                  if f == 0 and rng.random() < a.bucket_p else t for q, f, t in zip(rows, forms, texts)]
+    if getattr(a, "swap_p", 0) > 0:            # likewise: rng is drawn only with --swap-p
+        texts = [swap_text(data, q, rng) if f == 0 and t == q["text"] and rng.random() < a.swap_p else t
+                 for q, f, t in zip(rows, forms, texts)]
     Q = enc([man["query_prefix"] + t for t in texts], man["max_query_len"])
     P = enc([data.docs[i] for i in icons], a.max_passage_len)
     B, M = len(rows), len(icons)
@@ -849,6 +933,8 @@ def train(name: str, pool_tasks, holdout: bool, a, data_root: Path) -> None:
                 a.sel, a.pool_langs, a.sel_only, a.mp, a.adv, a.vlm_rows, a.vlm_only, a.vlm_n,
                 a.vlm_kd, a.train_langs, a.vlm_kd_src, a.vlm_kd_n)
     t_loss = teacher if a.kd_weight > 0 else None
+    if getattr(a, "swap_p", 0) > 0:
+        log(f"{name}: {data.build_swap(data_root, a.swap_mode)}")
     log(f"{name}: device {dev}; {data.pool_task_count} pool tasks ({len(data.pool)} rows), "
         f"{len(data.free)} free-signal rows ({a.free_per_epoch} per epoch), {len(data.distill)} "
         f"distillation rows, {len(data.val)} val, {len(data.held)} icons held out"
@@ -1259,6 +1345,12 @@ def main() -> None:
     ap.add_argument("--bucket-p", type=float, default=0.0,
                     help="put a content-free container heading (BUCKETS) before this share of the "
                          "title-form rows, labels and teacher targets unchanged")
+    ap.add_argument("--swap-p", type=float, default=0.0,
+                    help="put another training row's real parent heading (same language; "
+                         "swap_parents.json) before this share of the title-form rows, labels "
+                         "and teacher targets unchanged")
+    ap.add_argument("--swap-mode", choices=["any", "misleading"], default="any",
+                    help="misleading: only headings whose rows' top icon is no good icon of the row")
     ap.add_argument("--max-passage-len", type=int, default=256)
     ap.add_argument("--evals-per-epoch", type=int, default=2)
     ap.add_argument("--patience", type=int, default=3)

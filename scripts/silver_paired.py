@@ -9,6 +9,12 @@ For each pair A:B and view: mean ΔnDCG@5 (A − B) pooled over the eval sets wi
 95% interval, the same on Personal and on Realistic, and hit@1 wins/losses with McNemar's
 exact p (tcr.silver.paired). Dev tasks only, as in silver_eval.py. A method's rankings come
 from the first tag (default: newest first) that holds them.
+
+Views: title, parent, or any stored view suffix (pfuse-mean = <method>.v2+pfuse-mean,
+silver_eval.py --parent-fuse). `--b-view` scores B in another view than A, e.g. a fused view
+against the same checkpoint's parent view:
+
+    python scripts/silver_paired.py F1@x:F1@x --views pfuse-mean,pfuse-max --b-view parent
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ def main() -> None:
     ap.add_argument("pairs", nargs="+", help="A:B, method labels without the .v2 suffix")
     ap.add_argument("--version", default="v2")
     ap.add_argument("--views", default="title,parent")
+    ap.add_argument("--b-view", default="", help="B's view (default: the same as A's)")
     ap.add_argument("--extra-grades", default="", help="e.g. g1,g2,g3 (silver_eval.py --extra-grades)")
     ap.add_argument("--tags", default="", help="stored-ranking tags to search (default: all, newest first)")
     a = ap.parse_args()
@@ -58,21 +65,28 @@ def main() -> None:
 
     gold = f"judge + {a.extra_grades}" if a.extra_grades else "judge only"
     print(f"gold: {gold}; ΔnDCG@5 A − B [bootstrap 95%]; hit@1 A-only / B-only, McNemar p\n")
-    print("| A vs B | view | ΔnDCG@5 [95%] | Personal | Realistic | hit@1 |")
+    print("| A vs B | view | ΔnDCG@5 [95%] | Personal [95%] | Realistic [95%] | hit@1 |")
     print("|---|---|---:|---:|---:|---:|")
+
+    def sfx(view: str) -> str:
+        return f".{a.version}" + ("" if view == "title" else f"+{view}")
+
+    def ci(p: dict) -> str:
+        return f"{p['d_ndcg5']:+.3f} [{p['d_ndcg5_ci'][0]:+.3f}, {p['d_ndcg5_ci'][1]:+.3f}]"
+
     for view in a.views.split(","):
-        sfx = f".{a.version}" + ("+parent" if view == "parent" else "")
+        bview = a.b_view or view
         for pair in a.pairs:
             x, y = pair.split(":")
-            A, B = per_task(x + sfx), per_task(y + sfx)
+            A, B = per_task(x + sfx(view)), per_task(y + sfx(bview))
             p = silver.paired(A, B)
             sub = {d: silver.paired({k: v for k, v in A.items() if k.startswith(d + "/")},
                                     {k: v for k, v in B.items() if k.startswith(d + "/")})
                    for d in ("personal", "realistic")}
             pv = "< 0.001" if p["mcnemar_p"] < 0.001 else f"= {p['mcnemar_p']:.2f}"
-            print(f"| {x} vs {y} | {view} | {p['d_ndcg5']:+.3f} [{p['d_ndcg5_ci'][0]:+.3f}, "
-                  f"{p['d_ndcg5_ci'][1]:+.3f}] | {sub['personal']['d_ndcg5']:+.3f} | "
-                  f"{sub['realistic']['d_ndcg5']:+.3f} | {p['hit1_only_a']} / {p['hit1_only_b']}, p {pv} |")
+            vl = view if bview == view else f"{view} vs {bview}"
+            print(f"| {x} vs {y} | {vl} | {ci(p)} | {ci(sub['personal'])} | "
+                  f"{ci(sub['realistic'])} | {p['hit1_only_a']} / {p['hit1_only_b']}, p {pv} |")
 
 
 if __name__ == "__main__":

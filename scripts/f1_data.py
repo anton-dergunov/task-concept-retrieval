@@ -28,6 +28,8 @@ text), unpacking to f1_data[_smoke]/ with
                   an exact prefix of it: that build's scores (data/private/f1/teacher/,
                   from Kaggle) extended on the Mac to the new rewrite rows (--teachers), so
                   a Kaggle session needs no teacher checkpoint for the rewrite filter
+  swap_parents.json  train-split parent headings per language for train_f1.py --swap-p,
+                  without any equal to an eval task's heading (write_swap_parents)
   train_f1.py     the training script, so the tarball is all Colab / Kaggle needs
   i1_embed.py     glyph-image encoder for method I1 (tcr/methods/image.py)
   kaggle_session.py  the notebook's helpers (setup, restore, run, finish; docs/f1-kaggle-run.md)
@@ -86,6 +88,7 @@ def write(data: dict, smoke: bool, teachers=(), threads: int = 2) -> Path:
             for r in data[key]:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
     write_vlm(data, out)
+    write_swap_parents(out)
     from tcr.describe_v2 import glyph_png
     (out / "glyphs").mkdir()
     for r in data["icons"]:
@@ -93,6 +96,51 @@ def write(data: dict, smoke: bool, teachers=(), threads: int = 2) -> Path:
     if teachers and not smoke:
         extend_teachers(prev / "queries.jsonl", out, teachers, threads)
     return pack(out)
+
+
+def row_parent(q: dict) -> "str | None":
+    """The heading in a row's "Parent: title" form (tcr.finetune._texts), or None."""
+    tp, t = q.get("text_parent"), q["text"]
+    if not tp:
+        return None
+    assert tp.endswith(": " + t), (q["task_id"], tp, t)
+    return tp[:-len(t) - 2]
+
+
+def eval_parents() -> set:
+    """Every heading on any eval task's parent path (all eval sets, all splits, and the
+    translated set), normalized and casefolded."""
+    from tcr import silver
+    from tcr.org_query import normalize_text
+    tasks = [t for d in silver.EVAL_RUNS for t in silver.eval_tasks(d)] + silver._xling_records()
+    return {normalize_text(h).casefold() for t in tasks for h in (t.get("parents") or [])}
+
+
+def write_swap_parents(out: Path) -> None:
+    """swap_parents.json for train_f1.py --swap-p: the distinct parent headings of the
+    train-split rows, per language, without any that equals an eval task's heading (so no
+    eval text enters training by this route; the eval headings themselves never leave the
+    Mac). queries.jsonl is untouched."""
+    from tcr.org_query import normalize_text
+    ev = eval_parents()
+    keep: dict = {}
+    dropped: dict = {}
+    with open(out / "queries.jsonl", encoding="utf-8") as f:
+        for q in map(json.loads, f):
+            h = row_parent(q) if q["split"] == "train" else None
+            if not h:
+                continue
+            if normalize_text(h).casefold() in ev:
+                dropped.setdefault(q["lang"], set()).add(h)
+            else:
+                keep.setdefault(q["lang"], set()).add(h)
+    (out / "swap_parents.json").write_text(json.dumps(
+        {"note": "train_f1.py --swap-p: train-split parent headings per language; any equal to "
+                 "an eval task's heading removed (scripts/f1_data.py write_swap_parents)",
+         "headings": {l: sorted(v) for l, v in sorted(keep.items())}}, ensure_ascii=False, indent=0))
+    print("swap_parents.json: " + ", ".join(f"{l} {len(v)}" for l, v in sorted(keep.items()))
+          + " headings; dropped as eval headings: "
+          + (", ".join(f"{l} {len(v)}" for l, v in sorted(dropped.items())) or "none"))
 
 
 def write_vlm(data: dict, out: Path) -> None:
@@ -287,6 +335,7 @@ def main() -> None:
         with open(out / "icons.jsonl", encoding="utf-8") as fi, open(out / "queries.jsonl", encoding="utf-8") as fq:
             write_vlm({"icons": [json.loads(l) for l in fi if l.strip()],
                        "queries": [{"task_id": json.loads(l)["task_id"]} for l in fq if l.strip()]}, out)
+        write_swap_parents(out)
         tar = pack(out)
         print(f"-> {tar} ({tar.stat().st_size / 1e6:.1f} MB); queries.jsonl sha1 {sha[:12]} unchanged")
         return
