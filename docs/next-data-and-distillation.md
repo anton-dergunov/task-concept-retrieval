@@ -14,7 +14,8 @@ the small model +0.052 [+0.036, +0.069] on Realistic over the parent view, Perso
 [−0.006, +0.002]; the big model +0.017 on Realistic. Encoding the two texts as one batch
 costs +3–5% wall time (e5-large ~108 ms). The misleading-heading augmentation (`--swap-p`,
 session E) is built, smoke-tested and in the repacked data (rows and teacher scores
-identical to round 6c); whether to run it is the author's call.
+identical to round 6c); session E (account 2, ~4 h) runs both `-sw` arms as a comparison
+of a training-time fix with the query-time one ([kaggle-next-session.md](kaggle-next-session.md)).
 
 **2026-12-04:** round 6c is done and scored (f1-dual-encoder.md "Round 6c sessions D1/D2").
 All 13.3k VLM lists lift e5-large by +0.017 over 4k (Personal +0.010). Flash's lists train as

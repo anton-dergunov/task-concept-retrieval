@@ -1131,5 +1131,6 @@ nDCG@5 / hit@1 on plain silver: kd-final-vkd2 0.522 / 0.646 (parent) → 0.526 /
   F1@all-lr-para-all3k-vkd2-sw and F1@all-kd-final-vkd2-sw, p = 0.2; `swap_parents.json`
   in the data, 12,042 / 2,935 / 2,945 EN / ES / RU headings after dropping 253 equal to an
   eval heading). 98% of random heading draws are already misleading (the heading's top icon
-  is no good icon of the row), so the `--swap-mode misleading` variant gets no arm. Whether
-  to run it now that fusion fixes Realistic: see next-data-and-distillation.md (2026-12-05).
+  is no good icon of the row), so the `--swap-mode misleading` variant gets no arm. Session
+  E runs both arms to compare the training-time fix with fusion, and to see whether the two
+  stack ([kaggle-next-session.md](kaggle-next-session.md)).
