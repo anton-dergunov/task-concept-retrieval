@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Task icons</title>
+<link rel="stylesheet" href="/lib/theme.css">
+<style>
+:root { --cell: 56px; --gap: 8px; --title: 20px; --text: 17px; }
+@media (min-width: 700px) { :root { --cell: 76px; --gap: 10px; --title: 24px; --text: 18px; } }
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; padding-bottom: 0; }
+.gs-header { flex: none; }
+.wrap { width: 100%; max-width: 1100px; margin: 0 auto; padding-left: 16px; padding-right: 16px; }
+
+#datasets { flex: none; display: flex; gap: 8px; overflow-x: auto; padding-top: 8px; padding-bottom: 4px;
+  scrollbar-width: none; }
+#datasets::-webkit-scrollbar { display: none; }
+#datasets button { flex: none; min-height: 36px; padding: 4px 14px; font-size: 14px; }
+#datasets button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+#datasets button .n { color: var(--muted); font-weight: 400; }
+
+#task { flex: none; max-height: 32dvh; overflow-y: auto; padding-top: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+#task.expanded { max-height: 56dvh; }
+#title { font-size: var(--title); line-height: 1.3; font-weight: 650; margin: 0 0 6px; overflow-wrap: anywhere; }
+#title .parent { font-size: .8em; font-weight: 500; color: var(--muted); }
+#mark { font-size: 13px; font-weight: 600; margin-left: 6px; vertical-align: middle; }
+#alts { margin: -2px 0 6px; font-size: calc(var(--text) - 1px); color: var(--muted); }
+#alts div { overflow-wrap: anywhere; }
+#alts b { font-size: 11px; font-weight: 700; letter-spacing: .04em; margin-right: 6px; }
+#body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--text); line-height: 1.45; }
+#body.clamp { max-height: 6.9em; overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); }
+#body code { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--accent-soft); padding: 0 3px; border-radius: 4px; }
+#body a, #title a { text-decoration: none; }
+.ref { border-bottom: 1px dotted var(--muted); }
+#moreText { min-height: 32px; padding: 2px 10px; font-size: 14px; margin-top: 4px; border: 0; background: none; color: var(--accent); }
+
+#searchbar { flex: none; display: flex; gap: 8px; align-items: center; padding-top: 8px; padding-bottom: 8px; }
+#q { flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 9px 14px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--card); color: var(--fg); -webkit-appearance: none; appearance: none; }
+#clear { min-height: 40px; }
+
+#gridwrap { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+#gridwrap .wrap { padding-top: 8px; padding-bottom: 16px; }
+#moreIcons { border-radius: 12px; color: var(--accent); font-weight: 600; }
+#loading { padding: 24px 0; text-align: center; }
+
+footer { flex: none; border-top: 1px solid var(--line); background: var(--bg);
+  padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
+footer .wrap { display: flex; gap: 8px; padding-top: 8px; }
+#none { flex: 1; }
+#none[aria-pressed=true] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+#flag[aria-pressed=true] { color: var(--bad); border-color: var(--bad); }
+#next { min-width: 110px; }
+</style>
+</head>
+<body>
+<div id="datasets" class="wrap" role="tablist" aria-label="Dataset"></div>
+<section id="task" class="wrap">
+  <h1 id="title"></h1>
+  <div id="alts"></div>
+  <div id="body"></div>
+  <button id="moreText" class="hidden">more</button>
+</section>
+<div id="searchbar" class="wrap">
+  <input id="q" type="search" placeholder="Search icons by meaning" autocomplete="off" autocorrect="off"
+         autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="Search icons">
+  <button id="clear" class="hidden">Clear</button>
+</div>
+<div id="gridwrap"><div class="wrap" id="gridholder"><div id="loading" class="muted">Loading…</div></div></div>
+<footer><div class="wrap">
+  <button id="prev" aria-label="Previous task">←<kbd>←</kbd></button>
+  <button id="none" aria-pressed="false">No good icon</button>
+  <button id="flag" aria-pressed="false" aria-label="Flag the task for exclusion" title="Flag: exclude this task (garbled, too short, leaking)">⚑</button>
+  <button id="next" class="primary">Next →<kbd>→</kbd></button>
+</div></footer>
+<script type="module">
+import * as goldset from "/lib/goldset.js";
+import { rankGrid } from "/lib/rank.js";
+const { el, toast } = goldset;
+const $ = (id) => document.getElementById(id);
+const recall = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const store = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+const fmt = (n) => n.toLocaleString("en-US");
+
+// The dataset being labelled. "Still to do" means: in this dataset and without a label, so the
+// start position, N and "Next unlabelled" stay in it (skipped and flagged tasks count as handled).
+let DATASET = recall("tcr-icons:dataset");
+const t = await goldset.open({
+  isOpen: (id, label, item) => item.dataset === DATASET && (!label || label.status === "cleared"),
+});
+const DATASETS = t.meta.datasets || [];
+const LISTS = {};
+for (const d of DATASETS) LISTS[d.key] = [];
+for (const id of t.order) (LISTS[t.items[id].dataset] ||= []).push(id);
+if (t.current) DATASET = t.items[t.current].dataset;     // a deep link may open another dataset
+if (!LISTS[DATASET]) DATASET = DATASETS[0].key;
+const display = (key) => (DATASETS.find((d) => d.key === key) || { display: key }).display;
+const isDone = (id) => t.status(id) === "done";
+
+// --- org rendering ------------------------------------------------------------
+function esc(s) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }
+function shortUrl(u) {
+  try { const x = new URL(u); const p = x.pathname.replace(/\/$/, "");
+        const tail = p.split("/").filter(Boolean).slice(-1)[0] || "";
+        return x.hostname.replace(/^www\./, "") + (tail ? "/…/" + decodeURIComponent(tail).slice(0, 40) : ""); }
+  catch (e) { return u; }
+}
+function orgToHtml(text) {
+  const slots = [];
+  const hold = (html) => "\u0000" + (slots.push(html) - 1) + "\u0000";
+  const link = (target, desc) => {
+    if (/^https?:/.test(target)) return hold(`<a href="${esc(target)}" target="_blank" rel="noopener noreferrer">${esc(desc || shortUrl(target))}</a>`);
+    const label = desc || target.replace(/^[a-z][\w+.-]*:/i, "");
+    return hold(`<span class="ref">${esc(label)}</span>`);
+  };
+  let s = text
+    .replace(/\[\[([^\]]+)\]\[([^\]]+)\]\]/g, (_, tg, d) => link(tg, d))
+    .replace(/\[\[([^\]]+)\]\]/g, (_, tg) => link(tg, ""))
+    .replace(/https?:\/\/[^\s<>"\u0000]+[^\s<>".,;:!?)\u0000]/g, (u) => link(u, ""))
+    .replace(/(^|[\s(])([=~])(\S(?:.*?\S)?)\2(?=$|[\s.,;:!?)])/gm, (_, pre, m, inner) => pre + hold(`<code>${esc(inner)}</code>`));
+  s = esc(s)
+    .replace(/(^|[\s(])\*(\S(?:.*?\S)?)\*(?=$|[\s.,;:!?)])/gm, "$1<b>$2</b>")
+    .replace(/(^|[\s(])\/(\S(?:.*?\S)?)\/(?=$|[\s.,;:!?)])/gm, "$1<i>$2</i>")
+    .replace(/(^|[\s(])\+(\S(?:.*?\S)?)\+(?=$|[\s.,;:!?)])/gm, "$1<s>$2</s>")
+    .replace(/^(\s*)[-+] /gm, "$1• ");
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[+i]);
+}
+
+// --- detail files (title, body, grid), cached ------------------------------------
+const details = new Map();
+function detailOf(id) {
+  if (!details.has(id)) {
+    const p = fetch(t.url(t.items[id].detail), { credentials: "same-origin" })
+      .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); });
+    p.catch(() => details.delete(id));
+    details.set(id, p);
+  }
+  return details.get(id);
+}
+const iconUrl = (n) => t.url(`data/icons/${n}.png`);
+function prefetchAfter(id) {
+  const list = LISTS[t.items[id].dataset], i = list.indexOf(id);
+  for (const nid of list.slice(i + 1, i + 4)) {
+    detailOf(nid).then((d) => goldset.prefetch(d.icons.map(iconUrl))).catch(() => {});
+  }
+}
+
+// --- the current task's state -------------------------------------------------------
+// `mark` uses the labeller's own words: null (never answered), labelled, none, skip, flagged,
+// cleared. It maps onto goldset's statuses on save (labeller/README.md "Label format").
+let cur = null;   // {id, d (detail), ranking, mark, expanded, queries, shownAt, dirty}
+let saveTimer = null;
+const MARK_OF = (label) => {
+  if (!label) return null;
+  const v = label.value || {};
+  if (label.status === "done") return v.none ? "none" : "labelled";
+  return { skip: "skip", flag: "flagged", cleared: "cleared" }[label.status] || null;
+};
+const STATUS = { labelled: "done", none: "done", skip: "skip", flagged: "flag", cleared: "cleared" };
+
+const rg = rankGrid({ src: iconUrl, glyphs: true, empty: "No icons match",
+  onChange: (ranking, how) => {
+    if (!cur) return;
+    cur.ranking = ranking;
+    if (how === "pick" && rg.showingResults && $("q").value.trim()) rememberQuery($("q").value.trim());
+    if (how === "reorder") cur.mark = "labelled";
+    else cur.mark = ranking.length ? "labelled" : (cur.mark === null ? null : "cleared");
+    renderMarks(); scheduleSave();
+  } });
+
+function gridIcons() { return cur.expanded ? cur.d.icons.concat(cur.d.more || []) : cur.d.icons; }
+function moreButton() {
+  if (cur.expanded || !(cur.d.more || []).length) return null;
+  return el("button", { id: "moreIcons", onclick: () => {
+    cur.expanded = true;
+    rg.extend(gridIcons(), { tail: null });
+    if (cur.mark !== null) scheduleSave();   // record that the wider grid was seen
+  } }, `More icons (+${cur.d.more.length})`);
+}
+
+function save() {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (!cur || cur.mark === null || !cur.dirty) return;
+  const ranking = cur.mark === "none" ? [] : cur.ranking.slice();
+  const base = gridIcons();
+  const value = { ranking, expanded: cur.expanded, queries: cur.queries.slice(0, 50),
+                  search_added: ranking.filter((n) => !base.includes(n)), grid: cur.d.grid };
+  if (cur.mark === "none") value.none = true;
+  t.save(cur.id, value, { status: STATUS[cur.mark], ms: Date.now() - cur.shownAt });
+  cur.dirty = false;
+}
+function scheduleSave() { cur.dirty = true; clearTimeout(saveTimer); saveTimer = setTimeout(save, 350); }
+
+// --- rendering ------------------------------------------------------------------------
+function renderChips() {
+  $("datasets").replaceChildren(...DATASETS.map((d) => {
+    const list = LISTS[d.key], done = list.filter(isDone).length;
+    return el("button", { role: "tab", "aria-pressed": String(d.key === DATASET), onclick: () => setDataset(d.key) },
+      d.display, " ", el("span", { class: "n" }, `${fmt(done)}/${fmt(list.length)}`));
+  }));
+}
+function renderMarks() {
+  const m = cur ? cur.mark : null;
+  $("none").setAttribute("aria-pressed", String(m === "none"));
+  $("flag").setAttribute("aria-pressed", String(m === "flagged"));
+  const text = { labelled: "✓ ranked", none: "✓ no icon", skip: "skipped", flagged: "⚑ flagged" }[m] || "";
+  const mark = $("mark");
+  if (mark) { mark.textContent = text; mark.className = m === "labelled" || m === "none" ? "st-done" : m === "flagged" ? "st-flag" : "st-skip"; }
+}
+function renderTask(d) {
+  const parents = d.parents || [];
+  $("title").innerHTML = orgToHtml(d.title) + (parents.length
+    ? ` <span class="parent">(${orgToHtml(parents[parents.length - 1])})</span>` : "") + `<span id="mark"></span>`;
+  $("alts").innerHTML = (d.alts || []).map((a) => `<div><b>${esc(a.lang.toUpperCase())}</b>${orgToHtml(a.title)}</div>`).join("");
+  const body = $("body");
+  body.innerHTML = orgToHtml(d.body || "");
+  body.classList.add("clamp");
+  $("task").classList.remove("expanded");
+  $("task").scrollTop = 0;
+  requestAnimationFrame(() => {
+    const over = body.scrollHeight > body.clientHeight + 2;
+    if (!over) body.classList.remove("clamp");
+    $("moreText").classList.toggle("hidden", !over);
+    $("moreText").textContent = "more";
+  });
+}
+
+let token = 0;
+async function show(id, item, label) {
+  save();                                   // the previous task's pending change
+  if (item.dataset !== DATASET) { DATASET = item.dataset; store("tcr-icons:dataset", DATASET); }
+  renderChips();
+  const my = ++token;
+  clearSearch(false);
+  let d;
+  try { d = await detailOf(id); } catch (e) {
+    $("title").textContent = "Cannot load this task (offline, and never opened on this device)";
+    $("alts").innerHTML = ""; $("body").innerHTML = "";
+    $("gridholder").replaceChildren(el("div", { id: "loading", class: "muted" }, "Not available offline"));
+    cur = null; return;
+  }
+  if (my !== token) return;
+  const v = (label && label.value) || {};
+  const mark = MARK_OF(label);
+  cur = { id, d, mark, ranking: mark && mark !== "cleared" && mark !== "none" ? (v.ranking || []).slice() : [],
+          expanded: !!v.expanded, queries: [], shownAt: Date.now(), dirty: false };
+  renderTask(d);
+  rg.set(gridIcons(), cur.ranking, { tail: moreButton() });
+  if (!rg.node.isConnected) $("gridholder").replaceChildren(rg.node);
+  $("gridwrap").scrollTop = 0;
+  renderMarks();
+  prefetchAfter(id);
+}
+
+// --- navigation within the dataset ----------------------------------------------------
+function step(delta) {
+  const list = LISTS[DATASET], i = list.indexOf(t.current);
+  const j = i + delta;
+  if (j < 0) return;
+  if (j >= list.length) { toast(`Last task in ${display(DATASET)}`); return; }
+  t.go(list[j]);
+}
+function next() {
+  if (!cur) return step(1);
+  if (cur.mark === null || cur.mark === "cleared") { cur.mark = "skip"; cur.dirty = true; }
+  save();
+  step(1);
+}
+function setAndAdvance(mark, msg) {
+  if (!cur) return;
+  cur.mark = mark;
+  if (mark === "none") { cur.ranking = []; rg.setRanking([]); }
+  cur.dirty = true; save(); renderMarks(); toast(msg);
+  step(1);
+}
+function setDataset(key) {
+  if (key === DATASET) return;
+  save();
+  DATASET = key; store("tcr-icons:dataset", key);
+  const id = t.nextUnlabelled(null) || LISTS[key][0];
+  t.go(id);
+}
+
+// --- search -----------------------------------------------------------------------------
+let searchTimer = null;
+function rememberQuery(q) { if (cur && cur.queries[cur.queries.length - 1] !== q) cur.queries.push(q); }
+function onSearchInput() {
+  const q = $("q").value.trim();
+  $("clear").classList.toggle("hidden", !q);
+  clearTimeout(searchTimer);
+  if (!q) { rg.results(null); return; }
+  searchTimer = setTimeout(async () => {
+    try {
+      const r = await t.call("search", { q: $("q").value });
+      if ($("q").value.trim() !== q) return;
+      rg.results(r.icons); $("gridwrap").scrollTop = 0;
+    } catch (e) { toast("Search needs a connection"); }
+  }, 220);
+}
+function clearSearch(render = true) {
+  $("q").value = ""; $("clear").classList.add("hidden"); clearTimeout(searchTimer);
+  if (render && rg.showingResults) rg.results(null);
+}
+
+// --- wiring ---------------------------------------------------------------------------------
+t.header({
+  subtitle: () => {
+    const list = LISTS[DATASET] || [], i = list.indexOf(t.current);
+    const left = list.filter((x) => t.isOpen(x)).length;
+    return `${display(DATASET)} · #${fmt(i + 1)} of ${fmt(list.length)} · ${fmt(left)} left`;
+  },
+  menu: [{ label: `Go to task # in this dataset…`, run: () => {
+    const list = LISTS[DATASET];
+    const n = parseInt(prompt(`Task number (1–${list.length})`), 10);
+    if (n > 0 && n <= list.length) t.go(list[n - 1]); else if (n) toast("No such task");
+  } }],
+});
+t.onChange(() => renderChips());
+$("prev").onclick = () => { save(); step(-1); };
+$("next").onclick = next;
+$("none").onclick = () => setAndAdvance("none", "No good icon");
+$("flag").onclick = () => {
+  if (!cur) return;
+  if (cur.mark === "flagged") {
+    cur.mark = cur.ranking.length ? "labelled" : "cleared"; cur.dirty = true; save(); renderMarks(); toast("Unflagged");
+  } else setAndAdvance("flagged", "Flagged: excluded");
+};
+$("moreText").onclick = () => {
+  const open = $("body").classList.toggle("clamp");
+  $("task").classList.toggle("expanded", !open);
+  $("moreText").textContent = open ? "more" : "less";
+};
+$("q").addEventListener("input", onSearchInput);
+$("q").addEventListener("keydown", (e) => { if (e.key === "Enter") $("q").blur(); });
+$("clear").onclick = () => clearSearch();
+t.navKeys({
+  ArrowLeft: () => { save(); step(-1); }, k: () => { save(); step(-1); },
+  ArrowRight: next, j: next,
+  n: () => { save(); t.nextOpen(); },
+  "/": () => $("q").focus(),
+  Escape: () => clearSearch(),
+});
+document.addEventListener("visibilitychange", () => { if (document.hidden) save(); });
+window.addEventListener("pagehide", save);
+t.onItem(show);
+</script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build the self-contained labelling bundle that labeller/server.py serves.
+"""Build the labelling bundle that the goldset task is made from (scripts/goldset_task.py).
 
-Runs here (needs tcr + its ML deps); the NAS only needs the output + stdlib.
+Runs here (needs tcr + its ML deps); the labelling server only gets the output.
 
 labeller/bundle/  (gitignored — includes private tasks)
   datasets.json          [{key, display}] in registry order

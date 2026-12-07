@@ -250,9 +250,11 @@ The committee is itself a CV-worthy artifact (ensemble judging + disagreement-dr
 
 ### 6.4 Labelling tool (gold labels) — implemented in `labeller/`
 
-A **stdlib-only Python 3.8 server + single-page UI** (`labeller/server.py`, `labeller/index.html`),
-hosted on the NAS and reached over Tailscale from a phone, iPad or desktop. Candidates are
-precomputed on the Mac (`scripts/build_label_bundle.py`), so the server needs no ML dependencies.
+A task in **goldset**, the author's general labelling server (since 2026-12-07; until then a
+stdlib-only server of this repo's own, also on the NAS): the page `labeller/goldset_ui/`, built
+and published by `scripts/goldset_task.py`, reached over Tailscale from a phone, iPad or
+desktop (labeller/README.md). Candidates are precomputed on the Mac
+(`scripts/build_label_bundle.py`), so the server needs no ML dependencies.
 
 - Shows one task (title + collapsible body, org markup rendered) and a **grid of 30 icons**, with
   no icon names or descriptions (the end user only ever sees the glyph).
@@ -261,8 +263,9 @@ precomputed on the Mac (`scripts/build_label_bundle.py`), so the server needs no
   and "flag" (exclude the task) are distinct statuses.
 - **Search-augmented:** a BM25 search box over icon *descriptions* (Unicode tokens, light
   stemming, prefix completion of the word being typed) pulls in icons the matchers missed.
-- **Storage:** append-only JSONL event log per dataset (`labels/<dataset>.jsonl`, latest record
-  per task wins), saved on every tap, so a device switch or a closed tab loses nothing.
+- **Storage:** goldset's append-only event log, saved on every tap (kept on the device while
+  offline), so a device switch or a closed tab loses nothing; `scripts/import_labels.py` writes
+  it back as one log per dataset (`data/labels/<dataset>.jsonl`, latest record per task wins).
 
 **Bias control, by design:**
 

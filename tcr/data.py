@@ -233,8 +233,8 @@ def curation_label(rec: dict) -> Optional[str]:
 
 
 def icon_labels(path=None) -> Dict[str, str]:
-    """{icon name: level} from the manual review of the icon set (the labeller's
-    /curate page); icons not reviewed yet are absent. The file is an event log: the
+    """{icon name: level} from the manual review of the icon set (the old labeller's
+    /curate page, finished in October 2026); icons not reviewed yet are absent. The file is an event log: the
     latest event per icon wins. Each name stands for its glyph, i.e. for all of its
     aliases too."""
     path = path or config.CURATION_PATH
