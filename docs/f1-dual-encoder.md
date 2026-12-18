@@ -1127,10 +1127,65 @@ nDCG@5 / hit@1 on plain silver: kd-final-vkd2 0.522 / 0.646 (parent) → 0.526 /
   parent, inside the 200 ms budget; tasks without a parent need one encode. Using it in the
   agenda needs the exported bundle to take the title and the parent separately (an export
   change, only when asked).
-- **`--swap-p` (session E)** is built and smoke-tested (train_f1.py, presets
+- **`--swap-p` (session E)** was built for the comparison (train_f1.py, presets
   F1@all-lr-para-all3k-vkd2-sw and F1@all-kd-final-vkd2-sw, p = 0.2; `swap_parents.json`
   in the data, 12,042 / 2,935 / 2,945 EN / ES / RU headings after dropping 253 equal to an
   eval heading). 98% of random heading draws are already misleading (the heading's top icon
-  is no good icon of the row), so the `--swap-mode misleading` variant gets no arm. Session
-  E runs both arms to compare the training-time fix with fusion, and to see whether the two
-  stack ([kaggle-next-session.md](kaggle-next-session.md)).
+  is no good icon of the row), so the `--swap-mode misleading` variant got no arm. Results
+  in the next section.
+
+#### Round 6c session E: swapped headings (`-sw`, 2026-12-06)
+
+Session E (account 2, 2026-12-05/06, ~4 h) trained both small recipes with `--swap-p 0.2`:
+another training row's real heading before 20% of the title-form rows, labels and teacher
+targets unchanged. Silver [2026-12-06](../results/silver/2026-12-06.md); judge + g1–g6, all
+dev tasks, Personal and Realistic with their own bootstrap 95% intervals.
+
+**`-sw` against `-vkd2`, per view:**
+
+| comparison | title | parent | pfuse-p0.7 | pfuse-max |
+|---|---:|---:|---:|---:|
+| kd-final-vkd2-sw vs -vkd2, all | −0.004 [−0.007, −0.001] | −0.003 [−0.007, +0.001] | −0.008 [−0.011, −0.004] | −0.006 [−0.010, −0.003] |
+| Personal | −0.008 | −0.013 [−0.019, −0.008] | −0.015 | −0.013 |
+| Realistic | +0.009 | **+0.047 [+0.024, +0.068]** | −0.002 | +0.009 |
+| lr-para-all3k-vkd2-sw vs -vkd2, all | −0.003 [−0.007, +0.002] | +0.006 [+0.001, +0.011] | −0.001 [−0.006, +0.004] | +0.001 [−0.003, +0.006] |
+| Personal | −0.005 | −0.004 [−0.011, +0.004] | −0.007 | −0.006 |
+| Realistic | −0.007 | **+0.070 [+0.043, +0.096]** | +0.023 | +0.038 |
+
+Fused − parent view of the `-sw` arms (silver_paired.py `--b-view parent`): kd-final p0.7
+−0.002 [−0.004, +0.000], max −0.000; lr p0.7 −0.003, max −0.002; Realistic +0.001 to +0.004,
+all within noise.
+
+`parent_effect.py` (tasks with a parent; view − title):
+
+| method | view | Personal | Realistic | Realistic hit@1 | collapse, Realistic (title → view) |
+|---|---|---:|---:|---:|---:|
+| F1@all-kd-final-vkd2 | parent | +0.035 | −0.022 | −0.054 | 0.31 → 0.41 |
+| F1@all-kd-final-vkd2-sw | parent | +0.030 | **+0.017** | +0.016 | 0.31 → 0.35 |
+| F1@all-kd-final-vkd2 | p0.7 | +0.033 | +0.031 | +0.019 | 0.31 → 0.37 |
+| F1@all-kd-final-vkd2-sw | p0.7 | +0.027 | +0.020 | +0.025 | 0.31 → 0.32 |
+| F1@all-lr-para-all3k-vkd2 | parent | +0.042 | −0.029 | −0.038 | 0.31 → 0.45 |
+| F1@all-lr-para-all3k-vkd2-sw | parent | +0.044 | **+0.048** | +0.038 | 0.31 → 0.34 |
+| F1@all-lr-para-all3k-vkd2 | p0.7 | +0.040 | +0.018 | +0.019 | 0.31 → 0.38 |
+| F1@all-lr-para-all3k-vkd2-sw | p0.7 | +0.038 | +0.048 | +0.032 | 0.31 → 0.32 |
+
+nDCG@5 / hit@1 on plain silver: kd-final-vkd2-sw 0.520 / 0.649 (parent), 0.521 / 0.648 (max);
+lr-para-all3k-vkd2-sw 0.519 / 0.647 (parent), 0.518 / 0.647 (max).
+
+- **Swapped headings fix Realistic by training, as fusion does at query time.** The parent
+  view of both arms now beats their title view on Realistic (+0.017 and +0.048, from −0.022
+  and −0.029), and the collapse falls to 0.34–0.35, as low as fusion takes it. Unlike the
+  content-free buckets (`-bk`), a real but foreign topic teaches what was wrong: a heading
+  that names an icon may still be off-topic.
+- **It costs Personal, whose headings mostly do describe their tasks.** The model learns to
+  trust every heading less: kd-final loses −0.013 on Personal in the parent view, and the
+  title view drifts down too (−0.008). Overall the kd-final arm is −0.003 with the parent,
+  the lr arm +0.006.
+- **Training and fusion do not stack.** Fusion adds nothing to a `-sw` model (within noise
+  in both arms), and the fused `-sw` kd-final is −0.006 to −0.008 below the fused `-vkd2`,
+  all of it on Personal. The two fixes are the same fix: both stop a heading from bringing
+  in an icon of its own. Fusion does it without paying on Personal, since the unchanged
+  model still reads informative headings fully.
+- **Candidates unchanged:** small F1@all-kd-final-vkd2 with p0.7 fusion (0.526 / 0.649),
+  big F1@all-large-para-all3k-vkd2 with fusion (0.570–0.571). `-sw` would matter only where
+  fusion is not available (one text per query). This closes the parent-heading thread.

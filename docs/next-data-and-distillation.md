@@ -8,6 +8,13 @@ guides: [f1-kaggle-run.md](f1-kaggle-run.md) (training) and
 
 ## Where things stand (2026-11-22)
 
+**2026-12-18:** session E is scored (f1-dual-encoder.md "Round 6c session E"): swapped
+headings (`-sw`) fix Realistic's parent view by training (+0.047 and +0.070 there, parent −
+title now positive) but cost Personal (−0.013 for kd-final), and they do not stack with
+fusion, which stays the fix. The parent-heading thread is closed; candidates unchanged.
+Next: round 7, a second stage over the big model's top 20, a cross-encoder and a set-wise
+reranker trained on the VLM lists ([reranker-plan.md](reranker-plan.md) "Round 7").
+
 **2026-12-05:** query-time fusion of the title and parent views fixes Realistic without
 retraining (f1-dual-encoder.md "Query-time fusion"): weight 0.7 on the parent view gives
 the small model +0.052 [+0.036, +0.069] on Realistic over the parent view, Personal −0.002
@@ -463,11 +470,9 @@ Data and labels:
 - **Minimal pairs:** an LLM edits a task so the right icon changes ("Call the plumber about
   the sink" → "Email the plumber …"), labelled by the judge or the teacher; teaches what
   matters in a title.
-- **Parent-heading noise:** drop, swap or add a misleading parent. Content-free container
-  headings (round 6c D1, `--bucket-p`) did not fix Realistic (−0.029 → −0.015 parent − title,
-  nothing overall). Next: swapped headings, where another task's real topic heading goes
-  before a share of the title-form rows with the labels unchanged (f1-dual-encoder.md
-  "Round 6c sessions D1/D2").
+- ~~**Parent-heading noise**~~ (done): content-free buckets (`-bk`) did not fix Realistic;
+  swapped headings (`-sw`) did, at Personal's cost, and query-time fusion does it for free
+  (f1-dual-encoder.md "Round 6c session E").
 - **Query noise on the fly** (no LLM): typos, lowercase, dropped diacritics, token dropout.
 - **Pool translations into more languages** where step 2's rule says so.
 - ~~More active rounds if round 5 shows selection beats random~~: it did not (§6).

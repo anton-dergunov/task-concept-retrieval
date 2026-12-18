@@ -7,15 +7,20 @@ Shipped in the data tarball beside train_f1.py (scripts/f1_data.py `pack`). A se
     import kaggle_session as ks
     ks.setup("6c-D1")                      # checks; connects the bucket if the secret is attached
     ks.restore("F1-all-large-para-all3k-vkd2")   # only for a resume
+    ks.get_model("F1-all-large-para-all3k-vkd2")  # a first stage for train_rerank.py (round 7)
     ks.run({0: ["--run A --max-minutes 660 --state-at pause"], 1: ["--run B,C"]})
     ks.finish()                            # package, upload to the bucket, print the Mac command
     ks.end_session()                       # optional: check the uploads, then end the session
 
 The bucket (docs/f1-kaggle-run.md "The bucket") is gs://<project>-tcr-batch, the project
 taken from a service-account key stored as the Kaggle secret GCS_KEY. Its objects:
-f1/<tag>/f1_runs.tar.zst (finished runs, fetched on the Mac with scripts/f1_bucket.py) and
+f1/<tag>/f1_runs.tar.zst (finished runs, fetched on the Mac with scripts/f1_bucket.py),
 f1/paused/<run>.tar.zst + .json (a paused run's directory and its file sizes, for the next
-session's restore). Without the secret everything still works, but the archive must be
+session's restore) and f1/models/<run>.tar.zst (a finished checkpoint the Mac uploaded with
+`f1_bucket.py put-model`, for get_model()).
+
+run() starts train_f1.py for F1@ presets and train_rerank.py (round 7, second stages) for
+RR@ / SET@ / PW@ presets, which read first-stage checkpoints from TMP/models (get_model). Without the secret everything still works, but the archive must be
 downloaded from the notebook before the session ends, and a paused run survives only in
 /kaggle/working (Kaggle's "Files only" persistence), which in practice does not bring back
 large files (docs/f1-kaggle-run.md "Persistence"): with the bucket, nothing depends on it.
@@ -48,6 +53,9 @@ TMP = Path(os.environ.get("KS_TMP", "/tmp/ks"))      # the VM's disk: not saved,
 RUNS = WORK / "runs"
 DATA_DIR = Path(__file__).resolve().parent
 TRAIN = DATA_DIR / "train_f1.py"
+RERANK = DATA_DIR / "train_rerank.py"
+RERANK_PRESETS = ("RR@", "SET@", "PW@")
+MODELS = TMP / "models"                              # first-stage checkpoints (get_model)
 SECRET = "GCS_KEY"
 ARCHIVE = "f1_runs.tar.zst"
 
@@ -79,6 +87,8 @@ def setup(tag: str, vlm_sets: dict = None, min_free_gb: float = 15, bucket: bool
             f"this session uses {DATA_DIR}")
     log(f"data: {DATA_DIR}: {sorted(p.name for p in DATA_DIR.iterdir())}")
     assert TRAIN.exists(), f"no train_f1.py beside {__file__}"
+    if not RERANK.exists():
+        log("note: no train_rerank.py in this data version (RR@ / SET@ / PW@ runs need it)")
 
     sha = hashlib.sha1((DATA_DIR / "queries.jsonl").read_bytes()).hexdigest()
     import numpy as np
@@ -235,23 +245,62 @@ def run(queues: dict, every: int = 600) -> list:
     printed here at 5 minutes and then every `every` seconds."""
     if isinstance(next(iter(queues.values())), str):
         queues = {g: [q] for g, q in queues.items()}
-    base = f"{sys.executable} {TRAIN} --data {DATA_DIR} --out {RUNS}"
-    presets = TRAIN.read_text()
     for entries in queues.values():          # a misspelt name would train a default run for hours
         for e in entries:
             args = e.split()
+            script = _script(e)
             if "--run" in args and "--smoke" not in args:
+                presets = script.read_text()
                 for name in args[args.index("--run") + 1].split(","):
-                    assert f'"{name}"' in presets, f"{name} is not a preset in train_f1.py"
+                    assert f'"{name}"' in presets, f"{name} is not a preset in {script.name}"
     S["jobs"] = []
     for gpu, entries in queues.items():
-        cmd = "; ".join(f"{base} {e}" for e in entries)
+        cmd = "; ".join(_command(e) for e in entries)
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)}
         logf = WORK / f"gpu{gpu}.log"
         S["jobs"].append((gpu, subprocess.Popen(cmd, shell=True, env=env, stdout=open(logf, "w"),
                                                 stderr=subprocess.STDOUT)))
         log(f"GPU {gpu}: {len(entries)} command(s) -> {logf.name}")
     return watch(every, first=300)
+
+
+def _script(entry: str) -> Path:
+    """train_rerank.py for an entry whose --run names are all RR@ / SET@ / PW@ presets,
+    train_f1.py otherwise; one entry never mixes the two."""
+    args = entry.split()
+    names = args[args.index("--run") + 1].split(",") if "--run" in args else []
+    rr = [n.startswith(RERANK_PRESETS) for n in names]
+    assert not (any(rr) and not all(rr)), f"one entry runs one script's presets: {entry}"
+    return RERANK if names and all(rr) else TRAIN
+
+
+def _command(entry: str) -> str:
+    script = _script(entry)
+    extra = f" --models {MODELS}" if script == RERANK else ""
+    return f"{sys.executable} {script} --data {DATA_DIR} --out {RUNS}{extra} {entry}"
+
+
+def get_model(name: str) -> None:
+    """A finished checkpoint (e.g. a first stage for train_rerank.py) from the bucket's
+    f1/models/<name>.tar.zst into TMP/models/<name>, once per session."""
+    d = MODELS / name
+    if (d / "config.json").exists():
+        log(f"{name}: already in {MODELS}")
+        return
+    b = S["bucket"]
+    assert b is not None, "get_model needs the bucket (attach the GCS_KEY secret, rerun setup)"
+    blob = b.blob(f"f1/models/{name}.tar.zst")
+    assert blob.exists(), (f"no gs://{b.name}/f1/models/{name}.tar.zst: on the Mac, "
+                           f"scripts/f1_bucket.py put-model {name}")
+    MODELS.mkdir(parents=True, exist_ok=True)
+    tar = TMP / f"{name}.model.tar.zst"
+    t = time.time()
+    blob.download_to_filename(str(tar), timeout=600)
+    log(f"{name}: downloaded {tar.stat().st_size / 1e9:.2f} GB in {time.time() - t:.0f} s")
+    sh(f"zstd -dc '{tar}' | tar -xf - -C '{MODELS}'")
+    tar.unlink()
+    assert (d / "config.json").exists() and (d / "icon_matrix.npz").exists(), f"{d}: incomplete checkpoint"
+    log(f"{name}: ready in {d} ({sorted(p.name for p in d.iterdir())})")
 
 
 def tail(n: int = 2) -> None:
@@ -298,7 +347,7 @@ def finish() -> None:
     run's directory to the bucket; drop the bucket's copies of runs that have now finished."""
     assert not any(p.poll() is None for _, p in S["jobs"]), "queues still running: wait or ks.stop()"
     new = sorted(p.parent.name for p in RUNS.glob("*/done.json") if p.parent.name not in S["old"])
-    items = [f"runs/{n}" for n in new] + [i for i in ("runs/teacher", "gpu0.log", "gpu1.log")
+    items = [f"runs/{n}" for n in new] + [i for i in ("runs/teacher", "runs/vectors", "gpu0.log", "gpu1.log")
                                           if (WORK / i).exists()]
     log(f"finished this session: {new}")
     paused = _paused()

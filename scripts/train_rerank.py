@@ -1,0 +1,853 @@
+#!/usr/bin/env python3
+"""Train a second-stage reranker (round 7, docs/reranker-plan.md "Round 7") on F1's data
+tarball (scripts/f1_data.py). Standalone, like train_f1.py: torch + transformers (+ peft for
+the decoder reranker), so it runs unchanged on Kaggle.
+
+    python train_rerank.py --data f1_data --out runs --run RR@mini            # one run
+    python train_rerank.py --data f1_data --out runs --run RR@mini-vlm,RR@mini-soft   # a queue
+    python train_rerank.py --data f1_data --out runs --run SET@large --models /tmp/ks/models
+    python train_rerank.py --data f1_data --out runs --run RR@mini --smoke    # Mac CPU test
+
+A reranker reorders the first stage's top K icons for a task. Four kinds:
+
+  ce    a cross-encoder: reads "task [SEP] icon document" as one text and gives one logit
+        (AutoModelForSequenceClassification; mMiniLM or bge-reranker-v2-m3).
+  qwen  a decoder reranker (Qwen3-Reranker): the pair in a chat template, scored by
+        logit("yes") - logit("no") at the last position; trained with LoRA.
+  set   set-wise: a small transformer over frozen first-stage vectors, one token for the
+        query and one per candidate, so the candidates attend to each other (they compete).
+  pw    the same per-candidate features through an MLP, no attention: what competition adds.
+
+Training lists (one per training row; no new labels):
+  - VLM rows: a row whose task has a VLM list (vlm.jsonl: the big model's top 20, every
+    icon graded 0-3 by Argon or Flash). All grades known.
+  - judge rows: graded pool / para / adv / mp rows. Candidates: the shipped teacher's top 20
+    for the row's view (teacher/<run>.npz) plus up to 4 graded icons it missed. Known: the
+    judge's grades (3/2/1) and hard negatives (0); the rest is unknown.
+  For set / pw, the candidates are the given first stage's own top 20 (both views, fused by
+  max, as silver's pfuse-max), labelled from the VLM list and the judge where they know.
+
+Groups (ce / qwen): a training step reads --group candidates of each list (8, as bge's own
+recipe trains with groups of 8-16): the best-graded icon and a random draw of the rest, from
+the known icons only with --unknown mask (an unknown one adds no gradient there). A pair
+costs as much as an F1 passage, so full lists of 20-24 would take ~10 h per epoch for
+bge-reranker-v2-m3 on a T4. Validation always reranks the whole top 20.
+
+Loss: ListNet (cross-entropy between softmax of the model's scores and the gains 2^g - 1,
+normalized) over the known icons only (--unknown mask), or over the whole list with the
+teacher's softmax mixed into the target (--unknown soft, weight --soft-weight), plus
+--bce-weight × a pointwise BCE (grade >= 2) on known icons, for a later gate.
+
+Validation, the same for every kind: pool val rows (no first stage trained on them) with
+--first's own top 20 (default the deployed big model, F1-all-large-para-all3k-vkd2: both
+views, fused by max), nDCG@5 with gains = grades and unknown icons as misses, as silver
+counts them. So every arm needs --first's checkpoint in --models. The base evaluation is the
+untrained model (zero-shot; for set / pw the first stage itself, as their last layer starts
+at zero), and "first" is the first stage's own order.
+
+Every run writes <out>/<run with @ as ->/: train_log.jsonl, best/ (checkpoint + rr_meta.json),
+done.json (same shape as train_f1.py's, so kaggle_session.py and f1_data.py import take it).
+set / pw runs first encode the rows with the first stage (<out>/vectors/<first>.npz, reused).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+import numpy as np
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+
+BASE_LANGS = ("en", "es", "ru")
+TEACHER = "F1-all-large-all3k"       # the big model whose top 20 the VLM lists hold
+K = 20                               # candidates per list at inference
+EXTRA = 4                            # graded icons added to a judge list (training only)
+QWEN_INSTRUCTION = ("Given a to-do task, judge whether the icon described in the Document is a "
+                    "good icon for the task: one that shows at a glance what the task is about")
+QWEN_PREFIX = ("<|im_start|>system\nJudge whether the Document meets the requirements based on the "
+               "Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\"."
+               "<|im_end|>\n<|im_start|>user\n")
+QWEN_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+_MINI = {"kind": "ce", "model": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1", "lr": 3e-5,
+         "epochs": 2, "lists": 16, "judge_per_epoch": 16000}
+_LARGE_FIRST = "F1-all-large-para-all3k-vkd2"
+_SMALL_FIRST = "F1-all-kd-final-vkd2"
+_SET = {"kind": "set", "first": _LARGE_FIRST, "lr": 1e-3, "epochs": 30, "lists": 128,
+        "judge_per_epoch": 0, "evals_per_epoch": 1, "patience": 5}
+PRESETS = {
+    # cross-encoders (GPU)
+    "RR@mini": dict(_MINI),
+    "RR@mini-vlm": {**_MINI, "judge_per_epoch": 0, "epochs": 3},          # data ablation
+    "RR@mini-soft": {**_MINI, "unknown": "soft"},                         # target ablation
+    "RR@bge": {"kind": "ce", "model": "BAAI/bge-reranker-v2-m3", "lr": 1e-5, "epochs": 1,
+               "lists": 4, "judge_per_epoch": 4000, "checkpointing": True, "val_n": 600},
+    "RR@qwen": {"kind": "qwen", "model": "Qwen/Qwen3-Reranker-0.6B", "lr": 2e-4, "epochs": 1,
+                "lists": 4, "judge_per_epoch": 0, "checkpointing": True, "lora": 16, "val_n": 600},
+    # set-wise over frozen first-stage vectors (minutes)
+    "SET@large": dict(_SET),
+    "SET@large-nofs": {**_SET, "feats": False},       # no score / rank features, no residual
+    "PW@large": {**_SET, "kind": "pw"},
+    "SET@small": {**_SET, "first": _SMALL_FIRST},
+}
+DEFAULTS = {"kind": "ce", "model": None, "first": _LARGE_FIRST, "lr": 3e-5, "epochs": 1, "lists": 4,
+            "judge_per_epoch": 16000, "group": 8, "unknown": "mask", "soft_weight": 0.3, "soft_tau": 1.0,
+            "bce_weight": 0.2, "checkpointing": False, "lora": 0, "feats": True,
+            "evals_per_epoch": 4, "patience": 4, "vlm_sets": "train,cand,cand2,cand2f",
+            "max_len": 256, "max_doc_len": 192, "val_n": 1000, "hidden": 256, "layers": 2}
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def open_data(path: Path) -> Path:
+    """A data dir, or a .tar.gz that is unpacked next to itself (once)."""
+    if path.is_dir():
+        return path
+    out = path.parent / path.name.replace(".tar.gz", "")
+    if not (out / "manifest.json").exists():
+        with tarfile.open(path) as t:
+            t.extractall(path.parent)
+    return out
+
+
+def read_jsonl(p: Path) -> list:
+    with open(p, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def _h(s: str) -> int:
+    return int(hashlib.sha1(s.encode()).hexdigest()[:8], 16)
+
+
+# --- lists ---------------------------------------------------------------------------------
+
+class Lists:
+    """The training and validation lists. A list is a dict: row (index in queries.jsonl),
+    text (the parent form if any), cands (icon indices), grades (float per cand, -1 =
+    unknown), soft (the teacher's scaled score per cand, or None), src ("vlm" / "judge")."""
+
+    def __init__(self, root: Path, a):
+        self.root = root
+        self.manifest = json.loads((root / "manifest.json").read_text())
+        self.icons = read_jsonl(root / "icons.jsonl")
+        self.docs = [r["doc"] for r in self.icons]
+        sets = set(a.vlm_sets.split(","))
+        self.vlm = {r["task_id"]: r for r in read_jsonl(root / "vlm.jsonl") if r["set"] in sets}
+        tp = root / "teacher" / f"{TEACHER}.npz"
+        if not tp.exists():
+            raise SystemExit(f"no teacher scores {tp}: the lists need {TEACHER}'s top 64 per row")
+        d = np.load(tp)
+        self.t_idx, self.t_val = d["idx"], d["val"]
+        # queries.jsonl streamed: only the rows a list uses, only the fields it reads (the whole
+        # file as dicts takes GBs)
+        self.vlm_rows, self.judge_rows, val = [], [], []
+        keep = ("task_id", "source", "split", "lang", "text", "text_parent", "hard_negs", "sel")
+        with open(root / "queries.jsonl", encoding="utf-8") as f:
+            for i, line in enumerate(f):
+                q = json.loads(line)
+                if q["split"] == "train" and q["task_id"] in self.vlm:
+                    dst = self.vlm_rows
+                elif (q["split"] == "train" and q["grades"]
+                      and q["source"].startswith(("pool", "para", "adv", "mp"))):
+                    dst = self.judge_rows
+                elif q["split"] == "val" and not q.get("sel") and q["lang"] in BASE_LANGS and q["grades"]:
+                    dst = val
+                else:
+                    continue
+                r = {k: q.get(k) for k in keep}
+                r["_i"] = i
+                r["grades"] = {int(k): float(v) for k, v in q["grades"].items()}
+                dst.append(r)
+        val.sort(key=lambda q: _h(f"rr-val:{q['task_id']}:{q['lang']}"))
+        self.val_rows = val[:a.val_n] if a.val_n else val
+        if a.smoke:
+            rng = random.Random(0)
+            self.vlm_rows = rng.sample(self.vlm_rows, min(60, len(self.vlm_rows)))
+            self.judge_rows = rng.sample(self.judge_rows, min(60, len(self.judge_rows)))
+            self.val_rows = self.val_rows[:30]
+
+    @staticmethod
+    def text(q: dict) -> str:
+        return q.get("text_parent") or q["text"]
+
+    def teacher_top(self, q: dict) -> tuple:
+        form = 1 if q.get("text_parent") else 0
+        ix, v = self.t_idx[q["_i"], form], self.t_val[q["_i"], form]
+        if ix[0] < 0:
+            ix, v = self.t_idx[q["_i"], 0], self.t_val[q["_i"], 0]
+        ok = ix >= 0
+        return ix[ok].astype(int), v[ok].astype(np.float32)
+
+    def known(self, q: dict) -> dict:
+        """icon -> grade, from the VLM list (complete) or the judge (graded + hard negatives)."""
+        lab = self.vlm.get(q["task_id"])
+        if lab:
+            return {int(k): float(g) for k, g in lab["grades"].items()}
+        g = {i: 0.0 for i in q["hard_negs"]}
+        g.update(q["grades"])
+        return g
+
+    def teacher_list(self, q: dict, train: bool) -> dict:
+        """Candidates for ce / qwen: the VLM's 20 for a VLM row; else the teacher's top 20,
+        plus (training only) up to EXTRA graded icons it missed."""
+        ix, v = self.teacher_top(q)
+        tscore = dict(zip(ix.tolist(), v.tolist()))
+        lab = self.vlm.get(q["task_id"])
+        if lab and q["split"] == "train":
+            cands, src = [int(k) for k in lab["grades"]], "vlm"
+        else:
+            cands, src = ix[:K].tolist(), "judge"
+            if train:
+                have = set(cands)
+                missed = sorted((i for i in q["grades"] if i not in have), key=lambda i: -q["grades"][i])
+                cands += missed[:EXTRA]
+        kn = self.known(q)
+        low = min(tscore.values()) - 1.0 if tscore else 0.0
+        return {"row": q["_i"], "text": self.text(q), "cands": cands, "src": src,
+                "grades": [kn.get(i, -1.0) for i in cands],
+                "soft": [tscore.get(i, low) for i in cands]}
+
+    def epoch_lists(self, epoch: int, seed: int, judge_per_epoch: int) -> list:
+        rng = random.Random(seed * 1000 + epoch)
+        rows = list(self.vlm_rows)
+        if judge_per_epoch:
+            rows += rng.sample(self.judge_rows, min(judge_per_epoch, len(self.judge_rows)))
+        rng.shuffle(rows)
+        return rows
+
+
+# --- loss and metrics ---------------------------------------------------------------------
+
+def list_loss(s: torch.Tensor, g: torch.Tensor, valid: torch.Tensor, soft, a) -> tuple:
+    """Batched lists: s (B, L) scores, g (B, L) grades (-1 unknown), valid (B, L) real
+    candidates (not padding), soft (B, L) teacher scores or None. Returns (listnet, bce)."""
+    known = valid & (g >= 0)
+    gain = torch.where(known, torch.pow(2.0, g.clamp(min=0)) - 1, torch.zeros_like(g))
+    has = gain.sum(1) > 0
+    s = s.float()
+    if a.unknown == "soft" and soft is not None:
+        part = valid                              # the whole list competes
+        p = gain / gain.sum(1, keepdim=True).clamp(min=1e-9)
+        tq = torch.softmax(torch.where(valid, soft / a.soft_tau, torch.full_like(soft, -1e4)), 1)
+        p = torch.where(has[:, None], (1 - a.soft_weight) * p + a.soft_weight * tq, tq)
+        has = valid.any(1)                        # a list with no positive learns the teacher's
+    else:
+        part = known                              # unknown icons leave the softmax
+        p = gain / gain.sum(1, keepdim=True).clamp(min=1e-9)
+    logq = torch.log_softmax(torch.where(part, s, torch.full_like(s, -1e4)), 1)
+    ln = -(p * torch.where(part, logq, torch.zeros_like(logq))).sum(1)
+    listnet = ln[has].mean() if has.any() else s.sum() * 0
+    if known.any():
+        bce = F.binary_cross_entropy_with_logits(s[known], (g[known] >= 2).float())
+    else:
+        bce = s.sum() * 0
+    return listnet, bce
+
+
+def group(L: dict, a, rng: random.Random) -> dict:
+    """--group candidates of a training list: one of its best-graded icons, then a random
+    draw of the rest (known icons only with --unknown mask). Lists already that short stay."""
+    n = a.group
+    idx = list(range(len(L["cands"])))
+    pool = idx if a.unknown == "soft" else [j for j in idx if L["grades"][j] >= 0]
+    if not n or len(pool) <= n and len(pool) == len(idx):
+        return L
+    if not pool:                  # nothing known (mask): no gradient either way, keep it cheap
+        pool = idx[:2]
+    top = max((L["grades"][j] for j in pool), default=-1)
+    first = [rng.choice([j for j in pool if L["grades"][j] == top])] if pool and top > 0 else []
+    rest = [j for j in pool if j not in first]
+    keep = first + rng.sample(rest, min(n - len(first), len(rest)))
+    return {**L, "cands": [L["cands"][j] for j in keep], "grades": [L["grades"][j] for j in keep],
+            "soft": [L["soft"][j] for j in keep]}
+
+
+def ndcg5(order: list, grades: dict) -> tuple:
+    """nDCG@5 (gain = grade, unknown = 0) and hit@1 (grade >= 2) of a ranked icon list."""
+    disc = [1 / math.log2(r + 2) for r in range(5)]
+    dcg = sum(grades.get(i, 0.0) * d for i, d in zip(order[:5], disc))
+    ideal = sorted(grades.values(), reverse=True)[:5]
+    idcg = sum(x * d for x, d in zip(ideal, disc))
+    return (dcg / idcg if idcg else 0.0), int(grades.get(order[0], 0.0) >= 2) if order else 0
+
+
+def summarize(per: list) -> dict:
+    return {"n": len(per), "ndcg5": round(float(np.mean([x[0] for x in per])), 4) if per else None,
+            "hit1": round(float(np.mean([x[1] for x in per])), 4) if per else None}
+
+
+# --- cross-encoder and decoder rerankers ---------------------------------------------------
+
+class PairScorer:
+    """One score per (query, icon document) pair: a cross-encoder's logit, or for a Qwen3
+    reranker logit(yes) - logit(no) at the last position (left padding)."""
+
+    def __init__(self, a, docs: list, device: str, train: bool = True):
+        from transformers import AutoTokenizer
+        self.kind, self.device, self.a = a.kind, device, a
+        self.amp = device == "cuda"
+        src = a.init or a.model
+        if self.kind == "qwen":
+            from transformers import AutoModelForCausalLM
+            self.tok = AutoTokenizer.from_pretrained(a.model, padding_side="left")
+            base = AutoModelForCausalLM.from_pretrained(a.model, torch_dtype=torch.float32)
+            self.yes = self.tok.convert_tokens_to_ids("yes")
+            self.no = self.tok.convert_tokens_to_ids("no")
+            if a.lora:
+                from peft import LoraConfig, PeftModel, get_peft_model
+                if a.init:
+                    base = PeftModel.from_pretrained(base, a.init, is_trainable=train)
+                else:
+                    cfg = LoraConfig(r=a.lora, lora_alpha=2 * a.lora, lora_dropout=0.05, task_type="CAUSAL_LM",
+                                     target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                                                     "gate_proj", "up_proj", "down_proj"])
+                    base = get_peft_model(base, cfg)
+            self.model = base.to(device)
+            self.lm = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+            if a.checkpointing and train:
+                self.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                self.lm.enable_input_require_grads()
+            # documents cut to max_doc_len tokens once (the template must survive truncation)
+            ids = self.tok(docs, add_special_tokens=False, truncation=True, max_length=a.max_doc_len)["input_ids"]
+            self.docs = [self.tok.decode(x) for x in ids]
+            self.prefix = QWEN_PREFIX
+        else:
+            from transformers import AutoModelForSequenceClassification
+            self.tok = AutoTokenizer.from_pretrained(src)
+            self.model = AutoModelForSequenceClassification.from_pretrained(src, num_labels=1).to(device)
+            # the 250k-token embedding table stays frozen, as in train_f1.py: most of the
+            # model's size, and its Adam state would cost ~3 GB on bge-reranker-v2-m3
+            self.model.get_input_embeddings().weight.requires_grad_(False)
+            if a.checkpointing and train:
+                self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            self.docs = docs
+
+    def params(self) -> list:
+        return [p for p in self.model.parameters() if p.requires_grad]
+
+    def __call__(self, texts: list, icons: list) -> torch.Tensor:
+        a = self.a
+        ctx = torch.autocast("cuda", dtype=torch.float16) if self.amp else contextlib.nullcontext()
+        if self.kind == "qwen":
+            inp = [f"{self.prefix}<Instruct>: {QWEN_INSTRUCTION}\n<Query>: {t}\n<Document>: {self.docs[i]}{QWEN_SUFFIX}"
+                   for t, i in zip(texts, icons)]
+            # no truncation: the documents are cut already, and a cut template loses its suffix
+            enc = self.tok(inp, padding=True, return_tensors="pt").to(self.device)
+            with ctx:
+                h = self.lm.model(**enc).last_hidden_state[:, -1]
+                w = self.lm.lm_head.weight
+                return (h.float() @ (w[self.yes] - w[self.no]).float())
+        enc = self.tok(texts, [self.docs[i] for i in icons], padding=True, truncation="only_second",
+                       max_length=a.max_len, return_tensors="pt").to(self.device)
+        with ctx:
+            return self.model(**enc).logits.squeeze(-1).float()
+
+    @torch.no_grad()
+    def score_lists(self, lists: list, chunk: int = 64) -> list:
+        was = self.model.training
+        self.model.eval()
+        pairs = [(li, t) for li, L in enumerate(lists) for t in range(len(L["cands"]))]
+        out = [np.zeros(len(L["cands"]), np.float32) for L in lists]
+        for s in range(0, len(pairs), chunk):
+            part = pairs[s:s + chunk]
+            v = self([lists[li]["text"] for li, _ in part],
+                     [lists[li]["cands"][t] for li, t in part]).cpu().numpy()
+            for (li, t), x in zip(part, v):
+                out[li][t] = x
+        self.model.train(was)
+        return out
+
+    def save(self, path: Path) -> None:
+        self.model.save_pretrained(path, safe_serialization=True)
+        self.tok.save_pretrained(path)
+
+
+# --- set-wise reranker over frozen first-stage vectors -------------------------------------
+
+class SetReranker(nn.Module):
+    """Scores the first stage's top K for one query. Per candidate: its icon vector e, the
+    products q_t*e and q_p*e with the title and parent query vectors (whose sums are the
+    first stage's cosines), and with feats the three first-stage scores (title, parent,
+    fused) and a rank embedding. A query token carries [q_t, q_p]. attend=True: a small
+    transformer encoder over [query token, candidates], so each candidate sees the others;
+    attend=False: an MLP per candidate (sees only the query). The output layer starts at
+    zero and, with feats, adds alpha * the fused first-stage score, so an untrained model
+    ranks exactly as the first stage."""
+
+    def __init__(self, d: int, hidden: int = 256, layers: int = 2, heads: int = 4, feats: bool = True,
+                 attend: bool = True, k: int = K, dropout: float = 0.1, alpha: float = 20.0):
+        super().__init__()
+        self.feats, self.attend = feats, attend
+        self.cand = nn.Sequential(nn.Linear(3 * d + (3 if feats else 0), hidden), nn.GELU(),
+                                  nn.Linear(hidden, hidden))
+        self.query = nn.Linear(2 * d, hidden)
+        self.rank = nn.Embedding(k, hidden) if feats else None
+        if attend:
+            layer = nn.TransformerEncoderLayer(hidden, heads, 4 * hidden, dropout, batch_first=True,
+                                               norm_first=True, activation="gelu")
+            self.mix = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        else:
+            self.mix = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, 4 * hidden), nn.GELU(),
+                                     nn.Dropout(dropout), nn.Linear(4 * hidden, hidden))
+        self.out = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, 1))
+        nn.init.zeros_(self.out[1].weight)
+        nn.init.zeros_(self.out[1].bias)
+        self.alpha = nn.Parameter(torch.tensor(float(alpha))) if feats else None
+
+    def forward(self, qt, qp, E, s, valid):
+        """qt, qp (B, d); E (B, L, d) candidate vectors; s (B, L, 3) first-stage scores;
+        valid (B, L) real candidates. Returns (B, L) scores."""
+        x = [E, qt[:, None] * E, qp[:, None] * E] + ([s] if self.feats else [])
+        c = self.cand(torch.cat(x, -1))
+        if self.rank is not None:
+            c = c + self.rank.weight[None, :c.shape[1]]
+        q = self.query(torch.cat([qt, qp], -1))[:, None]
+        if self.attend:
+            pad = torch.cat([torch.zeros_like(valid[:, :1]), ~valid], 1)
+            h = self.mix(torch.cat([q, c], 1), src_key_padding_mask=pad)[:, 1:]
+        else:
+            h = c + self.mix(c + q)
+        out = self.out(h).squeeze(-1)
+        if self.feats:
+            out = out + self.alpha * s[..., 2]
+        return out
+
+
+def first_stage_vectors(a, lists: Lists, rows: list, device: str) -> dict:
+    """The first stage's query vectors (title and parent view) for these rows and its icon
+    matrix, cached in <out>/vectors/<first>.npz (fp16). Mean-pooled, normalized e5 with the
+    "query: " prefix and max length 64, as tcr/finetune.py's matcher encodes."""
+    from transformers import AutoModel, AutoTokenizer
+    want = sorted({q["_i"] for q in rows})
+    sha = hashlib.sha1(json.dumps(want).encode()).hexdigest()
+    path = Path(a.out) / "vectors" / f"{a.first}-{sha[:8]}.npz"
+    if path.exists():
+        d = np.load(path)
+        if str(d["rows_sha1"]) == sha:
+            log(f"{a.first}: vectors from {path}")
+            return {"rows": d["rows"], "qt": d["qt"], "qp": d["qp"], "icons": d["icons"]}
+    src = Path(a.models) / a.first
+    if not (src / "config.json").exists():
+        raise SystemExit(f"no first-stage checkpoint at {src} (ks.get_model('{a.first}'))")
+    im = np.load(src / "icon_matrix.npz")
+    pos = {str(n): j for j, n in enumerate(im["names"])}
+    names = [r["name"] for r in lists.icons]
+    missing = [n for n in names if n not in pos]
+    if missing:
+        raise SystemExit(f"{src}/icon_matrix.npz lacks {len(missing)} icons of icons.jsonl")
+    icons = im["matrix"][[pos[n] for n in names]].astype(np.float16)
+    tok = AutoTokenizer.from_pretrained(src)
+    model = AutoModel.from_pretrained(src).to(device).eval()
+    if device == "cuda":
+        model.half()
+    prefix, ml = lists.manifest["query_prefix"], lists.manifest["max_query_len"]
+    by_i = {q["_i"]: q for q in rows}
+
+    def enc(texts):
+        out = []
+        with torch.inference_mode():
+            for s in range(0, len(texts), 256):
+                e = tok([prefix + t for t in texts[s:s + 256]], padding=True, truncation=True,
+                        max_length=ml, return_tensors="pt").to(device)
+                h = model(**e).last_hidden_state.float()
+                m = e["attention_mask"].unsqueeze(-1).float()
+                out.append(F.normalize((h * m).sum(1) / m.sum(1).clamp(min=1e-9), dim=-1).cpu().numpy())
+        return np.concatenate(out).astype(np.float16)
+
+    t0 = time.time()
+    qt = enc([by_i[i]["text"] for i in want])
+    has_p = [i for i in want if by_i[i].get("text_parent")]
+    qp = qt.copy()
+    if has_p:
+        vp = enc([by_i[i]["text_parent"] for i in has_p])
+        at = {i: j for j, i in enumerate(want)}
+        qp[[at[i] for i in has_p]] = vp
+    log(f"{a.first}: encoded {len(want)} rows ({len(has_p)} with a parent) in {time.time() - t0:.0f} s")
+    model = None                  # frees the encoder; enc() is not called after this
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")      # atomic: two GPU queues share it
+    with open(tmp, "wb") as f:
+        np.savez(f, rows=np.array(want), qt=qt, qp=qp, icons=icons, rows_sha1=sha, first=a.first)
+    tmp.rename(path)
+    return {"rows": np.array(want), "qt": qt, "qp": qp, "icons": icons}
+
+
+class SetData:
+    """Per row: the first stage's top K by max(title, parent) cosine, the grades known for
+    them, and the tensors the set model reads (on the device, built per batch)."""
+
+    def __init__(self, lists: Lists, vec: dict, device: str):
+        self.dev = device
+        self.I = torch.tensor(vec["icons"], dtype=torch.float32, device=device)
+        self.at = {int(r): j for j, r in enumerate(vec["rows"])}
+        self.qt = torch.tensor(vec["qt"], dtype=torch.float32, device=device)
+        self.qp = torch.tensor(vec["qp"], dtype=torch.float32, device=device)
+        self.lists = lists
+        self.top = {}
+        rows = list(self.at)
+        for s in range(0, len(rows), 4096):
+            part = rows[s:s + 4096]
+            j = torch.tensor([self.at[r] for r in part], device=device)
+            st, sp = self.qt[j] @ self.I.T, self.qp[j] @ self.I.T
+            top = torch.maximum(st, sp).topk(K, dim=1).indices.cpu().numpy()
+            for r, t in zip(part, top):
+                self.top[r] = t
+
+    def batch(self, qrows: list) -> tuple:
+        j = torch.tensor([self.at[q["_i"]] for q in qrows], device=self.dev)
+        cands = torch.tensor(np.stack([self.top[q["_i"]] for q in qrows]), device=self.dev)
+        qt, qp = self.qt[j], self.qp[j]
+        E = self.I[cands]                                     # (B, K, d)
+        st = (E * qt[:, None]).sum(-1)
+        sp = (E * qp[:, None]).sum(-1)
+        s = torch.stack([st, sp, torch.maximum(st, sp)], -1)
+        g = torch.full(cands.shape, -1.0, device=self.dev)
+        for b, q in enumerate(qrows):
+            kn = self.lists.known(q)
+            for t, i in enumerate(self.top[q["_i"]]):
+                if int(i) in kn:
+                    g[b, t] = kn[int(i)]
+        valid = torch.ones_like(g, dtype=torch.bool)
+        return qt, qp, E, s, valid, g, cands
+
+
+@torch.no_grad()
+def first_stage_lists(data: SetData, lists: Lists, model=None) -> list:
+    """The val rows' lists from the first stage's top K: cands, grades (-1 unknown), the
+    fused first-stage score per cand ("first") and, given a set model, its score ("score")."""
+    out = []
+    for s0 in range(0, len(lists.val_rows), 512):
+        part = lists.val_rows[s0:s0 + 512]
+        qt, qp, E, s, valid, g, cands = data.batch(part)
+        sc = model(qt, qp, E, s, valid).cpu().numpy() if model is not None else None
+        first = s[..., 2].cpu().numpy()
+        for b in range(len(part)):
+            L = {"cands": cands[b].tolist(), "grades": g[b].tolist(), "first": first[b]}
+            if sc is not None:
+                L["score"] = sc[b]
+            out.append(L)
+    return out
+
+
+# --- training ------------------------------------------------------------------------------
+
+def pick_device(want: str) -> str:
+    if want != "auto":
+        return want
+    return "cuda" if torch.cuda.is_available() else "cpu"     # never train on MPS (f1-dual-encoder §9)
+
+
+def resolve(a, name: str):
+    """The run's settings: DEFAULTS < preset < command-line flags given explicitly."""
+    if name not in PRESETS and not a.smoke:
+        raise SystemExit(f"{name} is not a preset in train_rerank.py: {sorted(PRESETS)}")
+    cfg = {**DEFAULTS, **PRESETS.get(name, {})}
+    for k, v in vars(a).items():
+        if k in DEFAULTS and v is not None:
+            cfg[k] = v
+    r = argparse.Namespace(**{**vars(a), **cfg})
+    if r.smoke:
+        r.val_n = 30
+        if r.kind in ("ce", "qwen"):
+            r.lists = 1
+            r.judge_per_epoch = min(r.judge_per_epoch, 60)
+    return r
+
+
+def train(name: str, a, root: Path) -> None:
+    out = Path(a.out) / name.replace("@", "-")
+    if (out / "done.json").exists():
+        log(f"{name}: done already, skipped")
+        return
+    a = resolve(a, name)
+    dev = pick_device(a.device)
+    if dev == "cpu":
+        torch.set_num_threads(a.threads)
+    torch.manual_seed(a.seed)
+    lists = Lists(root, a)
+    log(f"{name}: kind {a.kind}, device {dev}; {len(lists.vlm_rows)} VLM rows, {len(lists.judge_rows)} "
+        f"judge rows ({a.judge_per_epoch} per epoch), {len(lists.val_rows)} val; unknown {a.unknown}")
+    out.mkdir(parents=True, exist_ok=True)
+    if a.kind in ("set", "pw"):
+        return train_set(name, a, lists, out, dev)
+    return train_pairs(name, a, lists, out, dev)
+
+
+def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, eval_fn, save_fn,
+          params: list, opt, dev: str) -> None:
+    """The shared loop: warmup + linear decay, AMP scaler, evaluations, best checkpoint,
+    patience, --max-minutes, done.json."""
+    total = a.max_steps or steps_per_epoch * a.epochs
+    warm = max(1, int(0.05 * total))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: min((s + 1) / warm, max(0.0, (total - s) / max(1, total - warm))))
+    scaler = torch.amp.GradScaler("cuda", enabled=dev == "cuda")
+    eval_at = {k * steps_per_epoch // a.evals_per_epoch for k in range(1, a.evals_per_epoch + 1)}
+    logf = open(out / "train_log.jsonl", "a", encoding="utf-8")
+
+    def write(rec):
+        logf.write(json.dumps(rec) + "\n")
+        logf.flush()
+
+    st = {"step": 0, "best": -1.0, "bad": 0, "history": [], "nan": 0}
+    t0 = time.time()
+    base = eval_fn()
+    write({"eval": "base", "step": 0, **base})
+    log(f"{name} eval base: nDCG@5 {base['all']['ndcg5']:.4f} hit@1 {base['all']['hit1']:.4f} "
+        f"(teacher order {base.get('first', {}).get('ndcg5')}) in {time.time() - t0:.0f} s")
+    st["history"].append({"step": 0, **base})
+    t_start, stop = time.time(), False
+    acc = {"listnet": 0.0, "bce": 0.0, "n": 0}
+    t_log = time.time()
+    while st["step"] < total and not stop:
+        epoch = st["step"] // steps_per_epoch
+        for b in range(steps_per_epoch):
+            ln, bce = step_fn(epoch, b)
+            loss = ln + a.bce_weight * bce
+            if not torch.isfinite(loss):
+                st["nan"] += 1
+                opt.zero_grad(set_to_none=True)
+                if st["nan"] > 50:
+                    raise SystemExit(f"{name}: {st['nan']} non-finite losses; stopping")
+                continue
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            scaler.step(opt)
+            scaler.update()
+            sched.step()
+            st["step"] += 1
+            acc["listnet"] += ln.item(); acc["bce"] += bce.item(); acc["n"] += 1
+            if st["step"] % 20 == 0 or a.smoke:
+                dt = (time.time() - t_log) / acc["n"]
+                mem = round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev == "cuda" else None
+                write({"step": st["step"], "listnet": round(acc["listnet"] / acc["n"], 4),
+                       "bce": round(acc["bce"] / acc["n"], 4), "lr": sched.get_last_lr()[0],
+                       "sec_per_step": round(dt, 3), "max_mem_gb": mem, "nan": st["nan"]})
+                if st["step"] % 100 == 0 or a.smoke:
+                    log(f"{name} step {st['step']}/{total} listnet {acc['listnet'] / acc['n']:.3f} "
+                        f"bce {acc['bce'] / acc['n']:.3f} ({dt:.2f} s/step, ≤ {(total - st['step']) * dt / 60:.0f} "
+                        f"min left)")
+                acc = {"listnet": 0.0, "bce": 0.0, "n": 0}
+                t_log = time.time()
+            if a.max_minutes and (time.time() - t_start) / 60 > a.max_minutes:
+                log(f"{name}: --max-minutes reached")
+                stop = True
+            if (b + 1) in eval_at or st["step"] >= total or stop:
+                m = eval_fn()
+                rec = {"eval": "val", "step": st["step"], "epoch": round(st["step"] / steps_per_epoch, 2), **m}
+                write(rec)
+                st["history"].append({"step": st["step"], **m})
+                log(f"{name} eval step {st['step']}: nDCG@5 {m['all']['ndcg5']:.4f} hit@1 {m['all']['hit1']:.4f} "
+                    f"(en {m.get('en', {}).get('ndcg5')}, es+ru {m.get('es+ru', {}).get('ndcg5')})")
+                if m["all"]["ndcg5"] > st["best"]:
+                    st["best"], st["bad"] = m["all"]["ndcg5"], 0
+                    save_fn(out / "best", st, m)
+                else:
+                    st["bad"] += 1
+                    if st["bad"] >= a.patience:
+                        log(f"{name}: no improvement in {a.patience} evaluations, stopping")
+                        stop = True
+            if stop or st["step"] >= total:
+                break
+    best = max(st["history"][1:], key=lambda h: h["all"]["ndcg5"]) if len(st["history"]) > 1 else None
+    args = {k: v for k, v in vars(a).items() if isinstance(v, (str, int, float, bool, type(None), list))}
+    (out / "done.json").write_text(json.dumps({
+        "run": name, "kind": a.kind, "rows": n_rows, "steps": st["step"], "steps_per_epoch": steps_per_epoch,
+        "base": base, "best": best, "nan_steps": st["nan"],
+        "train_minutes": round((time.time() - t_start) / 60, 1), "args": args}, indent=1))
+    log(f"{name}: done; best nDCG@5 {st['best']:.4f} (base {base['all']['ndcg5']:.4f}) -> {out / 'best'}")
+
+
+def _metrics(lists: list, scores: list, qrows: list) -> dict:
+    """nDCG@5 / hit@1 of each list reordered by scores, overall, by language group and source."""
+    per = {"all": [], "en": [], "es+ru": []}
+    for L, s, q in zip(lists, scores, qrows):
+        order = [L["cands"][j] for j in np.argsort(-np.asarray(s), kind="stable")]
+        m = ndcg5(order, {i: g for i, g in zip(L["cands"], L["grades"]) if g >= 0} | q["grades"])
+        per["all"].append(m)
+        per["en" if q["lang"] == "en" else "es+ru"].append(m)
+    return {k: summarize(v) for k, v in per.items() if v}
+
+
+def meta(a, name: str, st: dict, m: dict) -> dict:
+    return {"run": name, "kind": a.kind, "base_model": a.model, "first": a.first, "max_len": a.max_len,
+            "max_doc_len": a.max_doc_len, "lora": a.lora, "feats": a.feats, "hidden": a.hidden,
+            "layers": a.layers, "k": K, "qwen_instruction": QWEN_INSTRUCTION if a.kind == "qwen" else None,
+            "step": st["step"], "val": m}
+
+
+def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
+    if a.kind == "qwen":
+        _need_peft()
+    scorer = PairScorer(a, lists.docs, dev)
+    params = scorer.params()
+    log(f"{name}: {a.model}, {sum(p.numel() for p in params) / 1e6:.1f}M trainable parameters")
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.01)
+    vdata = SetData(lists, first_stage_vectors(a, lists, lists.val_rows, dev), dev)
+    val_lists = first_stage_lists(vdata, lists)
+    for L, q in zip(val_lists, lists.val_rows):
+        L["text"] = lists.text(q)
+    del vdata
+    first = _metrics(val_lists, [L["first"] for L in val_lists], lists.val_rows)["all"]
+    log(f"{name}: val lists from {a.first}'s top {K}: nDCG@5 {first['ndcg5']} in that order")
+    rows0 = lists.epoch_lists(0, a.seed, a.judge_per_epoch)
+    steps_per_epoch = max(1, len(rows0) // a.lists)
+    cache = {"epoch": -1, "rows": None}
+
+    def step_fn(epoch, b):
+        if cache["epoch"] != epoch:
+            cache["epoch"], cache["rows"] = epoch, lists.epoch_lists(epoch, a.seed, a.judge_per_epoch)
+        qrows = cache["rows"][b * a.lists:(b + 1) * a.lists]
+        Ls = [group(lists.teacher_list(q, train=True), a, random.Random(f"{a.seed}:{epoch}:{q['_i']}"))
+              for q in qrows]
+        L = max(len(x["cands"]) for x in Ls)
+        texts, icons, pos = [], [], []
+        for li, x in enumerate(Ls):
+            for t, i in enumerate(x["cands"]):
+                texts.append(x["text"]); icons.append(i); pos.append((li, t))
+        s_flat = scorer(texts, icons)
+        s = torch.zeros(len(Ls), L, device=dev)
+        idx = torch.tensor([li * L + t for li, t in pos], device=dev)
+        s = s.view(-1).index_put((idx,), s_flat).view(len(Ls), L)
+        g = torch.full((len(Ls), L), -1.0, device=dev)
+        soft = torch.zeros(len(Ls), L, device=dev)
+        valid = torch.zeros(len(Ls), L, dtype=torch.bool, device=dev)
+        for li, x in enumerate(Ls):
+            n = len(x["cands"])
+            g[li, :n] = torch.tensor(x["grades"], device=dev)
+            soft[li, :n] = torch.tensor(x["soft"], device=dev)
+            valid[li, :n] = True
+        return list_loss(s, g, valid, soft, a)
+
+    def eval_fn():
+        sc = scorer.score_lists(val_lists, chunk=a.eval_chunk)
+        if scorer.amp and not all(np.isfinite(x).all() for x in sc):
+            log(f"{name}: fp16 gives non-finite scores; training and scoring in fp32 from now on")
+            scorer.amp = False
+            sc = scorer.score_lists(val_lists, chunk=a.eval_chunk)
+        m = _metrics(val_lists, sc, lists.val_rows)
+        m["first"] = first
+        return m
+
+    def save_fn(path, st, m):
+        tmp = path.with_name(path.name + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        scorer.save(tmp)
+        (tmp / "rr_meta.json").write_text(json.dumps(meta(a, name, st, m), indent=1))
+        shutil.rmtree(path, ignore_errors=True)
+        tmp.rename(path)
+
+    _loop(name, a, out, len(rows0), steps_per_epoch, step_fn, eval_fn, save_fn, params, opt, dev)
+
+
+def train_set(name: str, a, lists: Lists, out: Path, dev: str) -> None:
+    rows = lists.vlm_rows + lists.judge_rows + lists.val_rows
+    vec = first_stage_vectors(a, lists, rows, dev)
+    data = SetData(lists, vec, dev)
+    d = data.I.shape[1]
+    model = SetReranker(d, a.hidden, a.layers, feats=a.feats, attend=a.kind == "set").to(dev)
+    params = list(model.parameters())
+    log(f"{name}: first stage {a.first} (d {d}); {sum(p.numel() for p in params) / 1e6:.2f}M parameters")
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.01)
+    train_rows = lists.vlm_rows + lists.judge_rows      # all of them each epoch: the model is tiny
+    steps_per_epoch = max(1, len(train_rows) // a.lists)
+    order = {"epoch": -1, "rows": None}
+
+    def step_fn(epoch, b):
+        if order["epoch"] != epoch:
+            r = list(train_rows)
+            random.Random(a.seed * 1000 + epoch).shuffle(r)
+            order["epoch"], order["rows"] = epoch, r
+        model.train()
+        qt, qp, E, s, valid, g, _ = data.batch(order["rows"][b * a.lists:(b + 1) * a.lists])
+        return list_loss(model(qt, qp, E, s, valid), g, valid, None, a)
+
+    @torch.no_grad()
+    def eval_fn():
+        model.eval()
+        Ls = first_stage_lists(data, lists, model)
+        m = _metrics(Ls, [L["score"] for L in Ls], lists.val_rows)
+        m["first"] = _metrics(Ls, [L["first"] for L in Ls], lists.val_rows)["all"]
+        return m
+
+    def save_fn(path, st, m):
+        tmp = path.with_name(path.name + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        torch.save(model.state_dict(), tmp / "model.pt")
+        (tmp / "rr_meta.json").write_text(json.dumps({**meta(a, name, st, m), "d": d}, indent=1))
+        shutil.rmtree(path, ignore_errors=True)
+        tmp.rename(path)
+
+    _loop(name, a, out, len(train_rows), steps_per_epoch, step_fn, eval_fn, save_fn, params, opt, dev)
+
+
+def _need_peft() -> None:
+    try:
+        import peft  # noqa: F401  (only whether it is installed)
+    except ImportError:
+        log("installing peft")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "peft"], check=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--data", required=True, help="f1_data dir or .tar.gz")
+    ap.add_argument("--out", required=True, help="runs dir")
+    ap.add_argument("--run", required=True, help="preset name(s), comma-separated: " + ", ".join(PRESETS))
+    ap.add_argument("--models", default="/tmp/ks/models", help="first-stage checkpoints (set / pw)")
+    ap.add_argument("--smoke", action="store_true", help="60 + 60 training lists, 30 val, for a CPU test")
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-minutes", type=float, default=0)
+    ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--init", default=None, help="start from this checkpoint (ce: a model dir; qwen: a LoRA dir)")
+    ap.add_argument("--eval-chunk", type=int, default=64, help="pairs per forward in evaluation")
+    for k, v in DEFAULTS.items():       # every preset setting can be overridden
+        flag = "--" + k.replace("_", "-")
+        if isinstance(v, bool):
+            ap.add_argument(flag, type=lambda s: s.lower() in ("1", "true", "yes", "on"), default=None)
+        else:
+            ap.add_argument(flag, type=type(v) if v is not None else str, default=None)
+    a = ap.parse_args()
+    root = open_data(Path(a.data))
+    for name in a.run.split(","):
+        t0 = time.time()
+        try:
+            train(name, a, root)
+        except SystemExit:
+            raise
+        except Exception as e:          # one failed run must not stop the queue
+            import traceback
+            traceback.print_exc()
+            log(f"{name}: FAILED ({type(e).__name__}: {e}) after {(time.time() - t0) / 60:.0f} min")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()

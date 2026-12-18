@@ -5,8 +5,8 @@
     python scripts/f1_data.py repack [--smoke] [--teachers T,..]   # same rows, current scripts and VLM labels (+ teacher scores)
     python scripts/f1_data.py import <runs dir, f1_runs.tar.zst or .zip>   # Kaggle / Colab results back
 
-`import` copies each finished run's best/ checkpoint to .cache/models/F1[-<tag>]/ (where
-the methods F1 and F1@<tag> load it) and its done.json + train_log.jsonl (metrics only) to
+`import` copies each finished run's best/ checkpoint to .cache/models/<run>/ (F1[-<tag>],
+where the methods F1 and F1@<tag> load it; RR-/SET-/PW-<tag> for rerank_eval.py) and its done.json + train_log.jsonl (metrics only) to
 results/f1/; glyph vectors from scripts/i1_embed.py (any i1/*.npz in it) go to .cache/i1/.
 
 Output: data/private/f1/f1_data[_smoke].tar.gz (private: it holds the Personal-style pool
@@ -31,6 +31,7 @@ text), unpacking to f1_data[_smoke]/ with
   swap_parents.json  train-split parent headings per language for train_f1.py --swap-p,
                   without any equal to an eval task's heading (write_swap_parents)
   train_f1.py     the training script, so the tarball is all Colab / Kaggle needs
+  train_rerank.py round 7's second stages (rerankers over the first stage's top 20)
   i1_embed.py     glyph-image encoder for method I1 (tcr/methods/image.py)
   kaggle_session.py  the notebook's helpers (setup, restore, run, finish; docs/f1-kaggle-run.md)
   glyphs/<name>.png  each icon's glyph, 256 px, black on white (public)
@@ -233,7 +234,7 @@ def extend_teachers(old_q: Path, out: Path, tags, threads: int) -> None:
 def pack(out: Path) -> Path:
     """Copy the current scripts into a built data dir and tar it. `repack` uses this alone:
     queries.jsonl stays byte-identical, so teacher scores keyed by its hash stay valid."""
-    for script in ("train_f1.py", "i1_embed.py", "kaggle_session.py"):
+    for script in ("train_f1.py", "train_rerank.py", "i1_embed.py", "kaggle_session.py"):
         shutil.copy(ROOT / "scripts" / script, out / script)
     tar = finetune.OUT_DIR / f"{out.name}.tar.gz"
     with tarfile.open(tar, "w:gz") as t:
@@ -286,6 +287,13 @@ def import_runs(src: Path) -> None:
         for p in teach:
             shutil.copy(p, tdir / p.name)
             print(f"teacher scores {p.name} -> {tdir}")
+    vecs = [p for p in base.rglob("*.npz") if p.parent.name == "vectors"]
+    if vecs:                      # train_rerank.py's first-stage query vectors (set / pw runs)
+        vdir = finetune.OUT_DIR / "vectors"
+        vdir.mkdir(parents=True, exist_ok=True)
+        for p in vecs:
+            shutil.copy(p, vdir / p.name)
+            print(f"first-stage vectors {p.name} -> {vdir}")
     res = ROOT / "results" / "f1"
     res.mkdir(parents=True, exist_ok=True)
     for run in sorted(found):

@@ -1,6 +1,8 @@
 # A second stage for the big model: cross-encoder and late interaction (plan)
 
-For the author and for the session that builds it. Status: **plan only (2026-11-23)**. It
+For the author and for the session that builds it. Status: **round 7 built (2026-12-18)**,
+§7: both a cross-encoder family and a set-wise reranker, trained in Kaggle session F
+([kaggle-next-session.md](kaggle-next-session.md)); §1–6 are the plan of 2026-11-23. It
 builds on the fine-tuned dual encoder (F1, [f1-dual-encoder.md](f1-dual-encoder.md)), which
 stays as the first stage. The run guide is [f1-kaggle-run.md](f1-kaggle-run.md). Deployment
 limits are in [deployment.md](deployment.md) "Two models".
@@ -142,3 +144,82 @@ split stays untouched until the final numbers.
   stay the check (argon-experiments.md "Not on the list").
 - Can the small model use any of this? Probably not: the phone's limit is memory, and both
   designs add to it. The small model keeps the dual encoder.
+
+## 7. Round 7: what was built (2026-12-18)
+
+**What changed since the plan.** (a) The VLM lists exist: 16,707 training rows (14,730
+tasks, sets train / cand / cand2 / cand2f) whose task has the big model's top 20 graded 0–3
+by Argon (or Flash), the complete listwise labels §4 hoped for. (b) g5 and g6 are done, so
+silver grades most of what a reranker can promote. (c) The latency budget is relaxed: the
+author accepts up to ~1 min per task, since icons are cached and only backfilled. (d) The
+first stage is now F1@all-large-para-all3k-vkd2 with query-time fusion. On silver dev
+(gold + g1–g6; `rerank_eval.py first`) it has hit@1 0.782, a good icon (grade ≥ 2) in its
+top 5 for 94.9% of tasks, top 10 97.7%, **top 20 98.8%**: K = 20 leaves little out. Its
+nDCG@5 is 0.661 there; the VLM reaches 0.808 over F1@all-large-all3k's top 20 (whose own
+nDCG@5 is 0.612).
+
+**Two families, one data path** (`scripts/train_rerank.py`, standalone like train_f1.py):
+
+| arm | kind | what it asks |
+|---|---|---|
+| RR@mini | cross-encoder, mMiniLM-L12 (mmarco, 118M) | the small cross-encoder |
+| RR@mini-vlm | same, VLM lists only | do the judge's lists add anything to the VLM's? |
+| RR@mini-soft | same, unknown icons get the teacher's soft targets | mask vs distil the unknowns |
+| RR@bge | cross-encoder, bge-reranker-v2-m3 (568M) | a strong multilingual reranker, fine-tuned |
+| RR@qwen | decoder, Qwen3-Reranker-0.6B, LoRA | an LLM reranker against an encoder one |
+| SET@large | 2-layer transformer over the first stage's query and top-20 icon vectors | candidates compete, ~1 ms |
+| SET@large-nofs | same without the score / rank features and the residual | does it only learn to trust stage 1? |
+| PW@large | same features, MLP per candidate, no attention | what competition adds |
+| SET@small | SET over the small model's vectors and top 20 | can the phone's model use it? |
+| RR0@mini, RR0@bge, RR0@qwen | the untrained bases | what fine-tuning adds (bge and Qwen: from their runs' base evaluation on val) |
+
+All three base models are Apache-2.0 (checked on their model cards, 2026-12-18).
+
+- **Lists.** A VLM row: the 20 icons the VLM saw, all graded. A judge row (85,739 graded
+  pool / para / adv / mp rows, sampled per epoch): the teacher's top 20 for the row's view
+  plus up to 4 graded icons it missed; known = the judge's grades and hard negatives.
+  Query = the parent form when there is one; icon side = F1's icon document, cut to 192
+  tokens. At 160 tokens Shows + Means + For would survive whole in every document, but most
+  of the look-alike contrast, which is what a reranker needs among similar glyphs, would not.
+- **Loss.** ListNet over the known icons (gains 2^g − 1), or over the whole list with 30% of
+  the target from the teacher's softmax (`-soft`), plus 0.2 × a pointwise BCE (grade ≥ 2)
+  for a later gate.
+- **Groups.** A cross-encoder step reads 8 candidates per list (the best-graded one and a
+  random draw of the known rest), as bge's own recipe trains with groups of 8–16. Full
+  lists would cost ~10 h per epoch for bge on a T4 (a pair costs as much as an F1 passage:
+  ~3.4k training tokens/s for an e5-large-sized model).
+- **Set model.** Per candidate: its icon vector, the products with the title and parent
+  query vectors, and the three first-stage scores and a rank embedding; a query token;
+  self-attention over the 21 tokens; the output layer starts at zero plus α × the fused
+  first-stage score, so the untrained model is exactly the first stage (checked: same val
+  nDCG@5). The rows are encoded once per session with the first stage
+  (`runs/vectors/<first>-<hash>.npz`, brought back to `data/private/f1/vectors/`).
+- **Validation, the same for all kinds:** pool val rows (no first stage trained on them),
+  each with the deployed big model's own top 20 (both views, fused by max). Base
+  evaluation = the untrained model (for set models, the first stage).
+- **Known risk.** The first stage trained on these training rows, so its scores there are
+  better than on new text; a model that reads them (the set models) may learn to trust them
+  too much. `-nofs` and dev tell.
+
+**Scoring on the Mac** (`scripts/rerank_eval.py`; `scripts/rerank_round7_score.sh` runs it
+all after the session): the dev tasks' top 20 from the first stage (checked: top 5 equal to
+the stored pfuse-max ranking on all 3,230 tasks), pair scores cached per model, stored
+silver rankings `<model>.v2+pfuse-max` (and `+vlm20` over the VLM's own lists; the identity
+reranker reproduces 0.661 and 0.612 exactly). Dev includes Personal, so it stays on the Mac.
+Measured per task (20 pairs as one batch):
+
+| model | CPU, 4 threads | MPS |
+|---|---:|---:|
+| mMiniLM (118M) | 0.49 s | 0.23 s |
+| bge-reranker-v2-m3 (568M) | 4.6 s | 2.2 s |
+| Qwen3-Reranker-0.6B | ~12 s | 6.0 s |
+| set model | 1 ms | — |
+
+MPS agrees with CPU (max |Δ| 0.0001, same top 5 on 20–30 tasks); fp16 and larger batches
+do not speed MPS up (compute-bound). All of these fit the relaxed budget; even bge would
+add ~2–5 s to a backfilled icon. Scoring all of dev would take ~2 h for bge and ~5 h for
+Qwen on MPS, so those two are scored on a fixed 1,000-task subset (paired against the
+first stage on the same tasks), and on full dev only if one wins. In the 30-row smoke
+tests the zero-shot rerankers were far below the first stage (mMiniLM 0.31, Qwen 0.45
+against 0.53 on val): rerankers trained on web search do not know what makes a good
+icon, so fine-tuning is the experiment.

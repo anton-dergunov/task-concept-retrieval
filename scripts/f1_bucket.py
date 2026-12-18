@@ -4,6 +4,7 @@
     python scripts/f1_bucket.py fetch <tag>      # download f1/<tag>/f1_runs.tar.zst, import, delete it
     python scripts/f1_bucket.py test             # the notebook's upload and restore, with the key (~1 min)
     python scripts/f1_bucket.py ls               # what is in gs://<bucket>/f1/
+    python scripts/f1_bucket.py put-model <run>  # .cache/models/<run> -> f1/models/<run>.tar.zst (ks.get_model)
 
 Everything runs as the account and project pinned in .env (tcr/gcp.py), in its bucket
 gs://<project>-tcr-batch, under f1/ only. The Kaggle notebook writes there with a service
@@ -178,6 +179,24 @@ def fetch(tag: str, keep: bool, do_import: bool) -> None:
         print("deleted", src, "(the local copy stays:", dst, ")")
 
 
+def put_model(run: str) -> None:
+    """Upload a finished checkpoint (.cache/models/<run>: config, weights, tokenizer,
+    icon_matrix.npz) as f1/models/<run>.tar.zst, which a session pulls with ks.get_model;
+    the lifecycle rule deletes it after LIFECYCLE_DAYS days."""
+    pin = gcp.verify()
+    src = ROOT / ".cache" / "models" / run
+    if not (src / "config.json").exists() or not (src / "icon_matrix.npz").exists():
+        sys.exit(f"{src}: no checkpoint with icon_matrix.npz")
+    dst = gcp.check_gs(f"gs://{pin.bucket}/{PREFIX}models/{run}.tar.zst")
+    with tempfile.TemporaryDirectory() as tmp:
+        tar = Path(tmp) / f"{run}.tar.zst"
+        t = time.time()
+        subprocess.run(f"tar -cf - -C '{src.parent}' '{run}' | zstd -3 -T2 -q -o '{tar}'", shell=True, check=True)
+        print(f"{run}: {tar.stat().st_size / 1e9:.2f} GB packed in {time.time() - t:.0f} s")
+        subprocess.run(["gcloud", "storage", "cp", str(tar), dst, *gcp.gcloud_flags()], check=True)
+    print(f"-> {dst}")
+
+
 def ls() -> None:
     pin = gcp.verify()
     r = gcloud("storage", "ls", "-l", "-r", f"gs://{pin.bucket}/{PREFIX}", check=False)
@@ -186,8 +205,8 @@ def ls() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["setup", "test", "fetch", "ls"])
-    ap.add_argument("tag", nargs="?", help="fetch: the session tag given to ks.setup()")
+    ap.add_argument("cmd", choices=["setup", "test", "fetch", "ls", "put-model"])
+    ap.add_argument("tag", nargs="?", help="fetch: the session tag given to ks.setup(); put-model: the run")
     ap.add_argument("--keep", action="store_true", help="fetch: leave the archive in the bucket")
     ap.add_argument("--no-import", action="store_true", help="fetch: download only")
     a = ap.parse_args()
@@ -199,6 +218,10 @@ def main() -> None:
         if not a.tag:
             ap.error("fetch needs the session tag")
         fetch(a.tag, a.keep, not a.no_import)
+    elif a.cmd == "put-model":
+        if not a.tag:
+            ap.error("put-model needs the run name, e.g. F1-all-large-para-all3k-vkd2")
+        put_model(a.tag)
     else:
         ls()
 
