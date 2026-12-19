@@ -101,17 +101,30 @@ PRESETS = {
                "lists": 4, "judge_per_epoch": 4000, "checkpointing": True, "val_n": 600},
     "RR@qwen": {"kind": "qwen", "model": "Qwen/Qwen3-Reranker-0.6B", "lr": 2e-4, "epochs": 1,
                 "lists": 4, "judge_per_epoch": 0, "checkpointing": True, "lora": 16, "val_n": 600},
+    # session G (reranker-plan.md "Session G"): alone every cross-encoder lost to the first
+    # stage, blended with it every one won. -res learns the correction to the first stage
+    # directly (score = CE + β · the first stage's z-score); -soft on bge with a second epoch.
+    "RR@mini-res": {**_MINI, "residual": True},
+    "RR@bge-soft": {"kind": "ce", "model": "BAAI/bge-reranker-v2-m3", "lr": 1e-5, "epochs": 2,
+                    "lists": 4, "judge_per_epoch": 4000, "checkpointing": True, "val_n": 600,
+                    "unknown": "soft"},
     # set-wise over frozen first-stage vectors (minutes)
     "SET@large": dict(_SET),
     "SET@large-nofs": {**_SET, "feats": False},       # no score / rank features, no residual
     "PW@large": {**_SET, "kind": "pw"},
     "SET@small": {**_SET, "first": _SMALL_FIRST},
+    # session G: SET@small on out-of-fold vectors. Each training row is encoded by the small
+    # model trained without its half of the source tasks (train_f1.py -oofA / -oofB, in --out);
+    # val rows, and dev on the Mac, by the full small model, as at test time.
+    "SET@small-oof": {**_SET, "first": _SMALL_FIRST,
+                      "oof": "F1@all-kd-final-vkd2-oofA,F1@all-kd-final-vkd2-oofB"},
 }
 DEFAULTS = {"kind": "ce", "model": None, "first": _LARGE_FIRST, "lr": 3e-5, "epochs": 1, "lists": 4,
             "judge_per_epoch": 16000, "group": 8, "unknown": "mask", "soft_weight": 0.3, "soft_tau": 1.0,
             "bce_weight": 0.2, "checkpointing": False, "lora": 0, "feats": True,
             "evals_per_epoch": 4, "patience": 4, "vlm_sets": "train,cand,cand2,cand2f",
-            "max_len": 256, "max_doc_len": 192, "val_n": 1000, "hidden": 256, "layers": 2}
+            "max_len": 256, "max_doc_len": 192, "val_n": 1000, "hidden": 256, "layers": 2,
+            "residual": False, "beta_lr": 1e-2, "oof": ""}
 
 
 def log(msg: str) -> None:
@@ -138,6 +151,16 @@ def _h(s: str) -> int:
     return int(hashlib.sha1(s.encode()).hexdigest()[:8], 16)
 
 
+def fold_of(q: dict) -> str:
+    """"A" or "B": the half of the source tasks a row belongs to, as train_f1.py's fold_of
+    (the same function: the -oofA model never saw a fold-A row in any form)."""
+    return "AB"[_h("oof:" + (q.get("orig_task_id") or q["task_id"])) % 2]
+
+
+def zscore(x: np.ndarray) -> np.ndarray:
+    return (x - x.mean()) / (x.std() + 1e-9)
+
+
 # --- lists ---------------------------------------------------------------------------------
 
 class Lists:
@@ -160,7 +183,7 @@ class Lists:
         # queries.jsonl streamed: only the rows a list uses, only the fields it reads (the whole
         # file as dicts takes GBs)
         self.vlm_rows, self.judge_rows, val = [], [], []
-        keep = ("task_id", "source", "split", "lang", "text", "text_parent", "hard_negs", "sel")
+        keep = ("task_id", "orig_task_id", "source", "split", "lang", "text", "text_parent", "hard_negs", "sel")
         with open(root / "queries.jsonl", encoding="utf-8") as f:
             for i, line in enumerate(f):
                 q = json.loads(line)
@@ -222,9 +245,18 @@ class Lists:
                 cands += missed[:EXTRA]
         kn = self.known(q)
         low = min(tscore.values()) - 1.0 if tscore else 0.0
+        # the teacher's z-scores within the list (for --residual), over the icons it scored;
+        # an icon outside its top 64 gets the lowest of them
+        have = np.array([tscore[i] for i in cands if i in tscore], np.float32)
+        if len(have) > 1:
+            z = dict(zip([i for i in cands if i in tscore], zscore(have).tolist()))
+            zlow = min(z.values())
+        else:
+            z, zlow = {}, 0.0
         return {"row": q["_i"], "text": self.text(q), "cands": cands, "src": src,
                 "grades": [kn.get(i, -1.0) for i in cands],
-                "soft": [tscore.get(i, low) for i in cands]}
+                "soft": [tscore.get(i, low) for i in cands],
+                "zsoft": [z.get(i, zlow) for i in cands]}
 
     def epoch_lists(self, epoch: int, seed: int, judge_per_epoch: int) -> list:
         rng = random.Random(seed * 1000 + epoch)
@@ -278,7 +310,7 @@ def group(L: dict, a, rng: random.Random) -> dict:
     rest = [j for j in pool if j not in first]
     keep = first + rng.sample(rest, min(n - len(first), len(rest)))
     return {**L, "cands": [L["cands"][j] for j in keep], "grades": [L["grades"][j] for j in keep],
-            "soft": [L["soft"][j] for j in keep]}
+            "soft": [L["soft"][j] for j in keep], "zsoft": [L["zsoft"][j] for j in keep]}
 
 
 def ndcg5(order: list, grades: dict) -> tuple:
@@ -432,22 +464,24 @@ class SetReranker(nn.Module):
         return out
 
 
-def first_stage_vectors(a, lists: Lists, rows: list, device: str) -> dict:
-    """The first stage's query vectors (title and parent view) for these rows and its icon
+def first_stage_vectors(a, lists: Lists, rows: list, device: str, first: str = None, src: Path = None) -> dict:
+    """A first stage's query vectors (title and parent view) for these rows and its icon
     matrix, cached in <out>/vectors/<first>.npz (fp16). Mean-pooled, normalized e5 with the
-    "query: " prefix and max length 64, as tcr/finetune.py's matcher encodes."""
+    "query: " prefix and max length 64, as tcr/finetune.py's matcher encodes. Default: --first
+    from --models; an out-of-fold model passes its own name and checkpoint dir."""
     from transformers import AutoModel, AutoTokenizer
+    first = first or a.first
     want = sorted({q["_i"] for q in rows})
     sha = hashlib.sha1(json.dumps(want).encode()).hexdigest()
-    path = Path(a.out) / "vectors" / f"{a.first}-{sha[:8]}.npz"
+    path = Path(a.out) / "vectors" / f"{first}-{sha[:8]}.npz"
     if path.exists():
         d = np.load(path)
         if str(d["rows_sha1"]) == sha:
-            log(f"{a.first}: vectors from {path}")
+            log(f"{first}: vectors from {path}")
             return {"rows": d["rows"], "qt": d["qt"], "qp": d["qp"], "icons": d["icons"]}
-    src = Path(a.models) / a.first
+    src = src or Path(a.models) / first
     if not (src / "config.json").exists():
-        raise SystemExit(f"no first-stage checkpoint at {src} (ks.get_model('{a.first}'))")
+        raise SystemExit(f"no first-stage checkpoint at {src} (ks.get_model('{first}'))")
     im = np.load(src / "icon_matrix.npz")
     pos = {str(n): j for j, n in enumerate(im["names"])}
     names = [r["name"] for r in lists.icons]
@@ -481,44 +515,85 @@ def first_stage_vectors(a, lists: Lists, rows: list, device: str) -> dict:
         vp = enc([by_i[i]["text_parent"] for i in has_p])
         at = {i: j for j, i in enumerate(want)}
         qp[[at[i] for i in has_p]] = vp
-    log(f"{a.first}: encoded {len(want)} rows ({len(has_p)} with a parent) in {time.time() - t0:.0f} s")
+    log(f"{first}: encoded {len(want)} rows ({len(has_p)} with a parent) in {time.time() - t0:.0f} s")
     model = None                  # frees the encoder; enc() is not called after this
     if device == "cuda":
         torch.cuda.empty_cache()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")      # atomic: two GPU queues share it
     with open(tmp, "wb") as f:
-        np.savez(f, rows=np.array(want), qt=qt, qp=qp, icons=icons, rows_sha1=sha, first=a.first)
+        np.savez(f, rows=np.array(want), qt=qt, qp=qp, icons=icons, rows_sha1=sha, first=first)
     tmp.rename(path)
     return {"rows": np.array(want), "qt": qt, "qp": qp, "icons": icons}
 
 
+def wait_for_run(a, run: str, minutes: float = 90) -> Path:
+    """A train_f1.py run's best checkpoint in --out, waiting (the other GPU's queue) up to
+    `minutes` for its done.json."""
+    d = Path(a.out) / run.replace("@", "-")
+    t0 = time.time()
+    while not (d / "done.json").exists():
+        if (time.time() - t0) / 60 > minutes:
+            raise RuntimeError(f"{run} did not finish within {minutes} min ({d})")
+        log(f"waiting for {run} (the other GPU) ...")
+        time.sleep(60)
+    if not (d / "best" / "icon_matrix.npz").exists():
+        raise RuntimeError(f"{d}/best has no checkpoint")
+    return d / "best"
+
+
+def oof_vectors(a, lists: Lists, train_rows: list, dev: str) -> dict:
+    """Vectors for --oof: each training row from the fold model that never saw its half of
+    the source tasks (the first --oof run left out fold A, the second fold B), each with that
+    model's own icon matrix; the val rows from the full --first, as at test time. Returns
+    the usual dict plus "which" (per row: 0 = --first, 1 = fold A's model, 2 = fold B's)."""
+    runs = a.oof.split(",")
+    assert len(runs) == 2, "--oof takes two train_f1.py runs: the one without fold A, then without fold B"
+    parts = [first_stage_vectors(a, lists, lists.val_rows, dev)]
+    for fold, run in zip("AB", runs):
+        rows = [q for q in train_rows if fold_of(q) == fold]
+        src = wait_for_run(a, run)
+        parts.append(first_stage_vectors(a, lists, rows, dev, first=run.replace("@", "-"), src=src))
+        log(f"{run}: {len(rows)} fold-{fold} training rows encoded by the model that never saw them")
+    return {"rows": np.concatenate([p["rows"] for p in parts]),
+            "qt": np.concatenate([p["qt"] for p in parts]), "qp": np.concatenate([p["qp"] for p in parts]),
+            "icons": np.stack([p["icons"] for p in parts]),
+            "which": np.concatenate([np.full(len(p["rows"]), m) for m, p in enumerate(parts)])}
+
+
 class SetData:
     """Per row: the first stage's top K by max(title, parent) cosine, the grades known for
-    them, and the tensors the set model reads (on the device, built per batch)."""
+    them, and the tensors the set model reads (on the device, built per batch). vec["icons"]
+    is one icon matrix (N, d) or, for out-of-fold vectors, one per model (M, N, d) with
+    vec["which"] naming each row's model."""
 
     def __init__(self, lists: Lists, vec: dict, device: str):
         self.dev = device
-        self.I = torch.tensor(vec["icons"], dtype=torch.float32, device=device)
+        icons = vec["icons"] if vec["icons"].ndim == 3 else vec["icons"][None]
+        self.I = torch.tensor(icons, dtype=torch.float32, device=device)          # (M, N, d)
+        which = vec.get("which")
+        which = np.zeros(len(vec["rows"]), np.int64) if which is None else np.asarray(which, np.int64)
+        self.which = torch.tensor(which, device=device)
         self.at = {int(r): j for j, r in enumerate(vec["rows"])}
         self.qt = torch.tensor(vec["qt"], dtype=torch.float32, device=device)
         self.qp = torch.tensor(vec["qp"], dtype=torch.float32, device=device)
         self.lists = lists
         self.top = {}
-        rows = list(self.at)
-        for s in range(0, len(rows), 4096):
-            part = rows[s:s + 4096]
-            j = torch.tensor([self.at[r] for r in part], device=device)
-            st, sp = self.qt[j] @ self.I.T, self.qp[j] @ self.I.T
-            top = torch.maximum(st, sp).topk(K, dim=1).indices.cpu().numpy()
-            for r, t in zip(part, top):
-                self.top[r] = t
+        for m in range(self.I.shape[0]):
+            rows = [r for r in self.at if which[self.at[r]] == m]
+            for s in range(0, len(rows), 4096):
+                part = rows[s:s + 4096]
+                j = torch.tensor([self.at[r] for r in part], device=device)
+                st, sp = self.qt[j] @ self.I[m].T, self.qp[j] @ self.I[m].T
+                top = torch.maximum(st, sp).topk(K, dim=1).indices.cpu().numpy()
+                for r, t in zip(part, top):
+                    self.top[r] = t
 
     def batch(self, qrows: list) -> tuple:
         j = torch.tensor([self.at[q["_i"]] for q in qrows], device=self.dev)
         cands = torch.tensor(np.stack([self.top[q["_i"]] for q in qrows]), device=self.dev)
         qt, qp = self.qt[j], self.qp[j]
-        E = self.I[cands]                                     # (B, K, d)
+        E = self.I[self.which[j][:, None], cands]             # (B, K, d), each row's own model
         st = (E * qt[:, None]).sum(-1)
         sp = (E * qp[:, None]).sum(-1)
         s = torch.stack([st, sp, torch.maximum(st, sp)], -1)
@@ -696,7 +771,7 @@ def meta(a, name: str, st: dict, m: dict) -> dict:
     return {"run": name, "kind": a.kind, "base_model": a.model, "first": a.first, "max_len": a.max_len,
             "max_doc_len": a.max_doc_len, "lora": a.lora, "feats": a.feats, "hidden": a.hidden,
             "layers": a.layers, "k": K, "qwen_instruction": QWEN_INSTRUCTION if a.kind == "qwen" else None,
-            "step": st["step"], "val": m}
+            "step": st["step"], "val": m, "residual": bool(a.residual)}
 
 
 def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
@@ -705,7 +780,13 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
     scorer = PairScorer(a, lists.docs, dev)
     params = scorer.params()
     log(f"{name}: {a.model}, {sum(p.numel() for p in params) / 1e6:.1f}M trainable parameters")
-    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.01)
+    groups = [{"params": params}]
+    beta = None
+    if a.residual:            # score = CE + β · z(first stage); β learnt, at its own (larger) rate
+        beta = nn.Parameter(torch.tensor(1.0, device=dev))
+        groups.append({"params": [beta], "lr": a.beta_lr, "weight_decay": 0.0})
+        params = params + [beta]
+    opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=0.01)
     vdata = SetData(lists, first_stage_vectors(a, lists, lists.val_rows, dev), dev)
     val_lists = first_stage_lists(vdata, lists)
     for L, q in zip(val_lists, lists.val_rows):
@@ -734,12 +815,16 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
         s = s.view(-1).index_put((idx,), s_flat).view(len(Ls), L)
         g = torch.full((len(Ls), L), -1.0, device=dev)
         soft = torch.zeros(len(Ls), L, device=dev)
+        zs = torch.zeros(len(Ls), L, device=dev)
         valid = torch.zeros(len(Ls), L, dtype=torch.bool, device=dev)
         for li, x in enumerate(Ls):
             n = len(x["cands"])
             g[li, :n] = torch.tensor(x["grades"], device=dev)
             soft[li, :n] = torch.tensor(x["soft"], device=dev)
+            zs[li, :n] = torch.tensor(x["zsoft"], device=dev)
             valid[li, :n] = True
+        if beta is not None:
+            s = s + beta * zs
         return list_loss(s, g, valid, soft, a)
 
     def eval_fn():
@@ -748,15 +833,22 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
             log(f"{name}: fp16 gives non-finite scores; training and scoring in fp32 from now on")
             scorer.amp = False
             sc = scorer.score_lists(val_lists, chunk=a.eval_chunk)
+        if beta is not None:
+            b = float(beta.detach())
+            sc = [x + b * zscore(np.asarray(L["first"], np.float32)) for x, L in zip(sc, val_lists)]
         m = _metrics(val_lists, sc, lists.val_rows)
         m["first"] = first
+        if beta is not None:
+            m["beta"] = round(float(beta.detach()), 4)
+            log(f"{name}: beta {m['beta']}")
         return m
 
     def save_fn(path, st, m):
         tmp = path.with_name(path.name + ".tmp")
         shutil.rmtree(tmp, ignore_errors=True)
         scorer.save(tmp)
-        (tmp / "rr_meta.json").write_text(json.dumps(meta(a, name, st, m), indent=1))
+        extra = {"beta": float(beta.detach())} if beta is not None else {}
+        (tmp / "rr_meta.json").write_text(json.dumps({**meta(a, name, st, m), **extra}, indent=1))
         shutil.rmtree(path, ignore_errors=True)
         tmp.rename(path)
 
@@ -764,10 +856,12 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
 
 
 def train_set(name: str, a, lists: Lists, out: Path, dev: str) -> None:
-    rows = lists.vlm_rows + lists.judge_rows + lists.val_rows
-    vec = first_stage_vectors(a, lists, rows, dev)
+    if a.oof:
+        vec = oof_vectors(a, lists, lists.vlm_rows + lists.judge_rows, dev)
+    else:
+        vec = first_stage_vectors(a, lists, lists.vlm_rows + lists.judge_rows + lists.val_rows, dev)
     data = SetData(lists, vec, dev)
-    d = data.I.shape[1]
+    d = data.I.shape[-1]
     model = SetReranker(d, a.hidden, a.layers, feats=a.feats, attend=a.kind == "set").to(dev)
     params = list(model.parameters())
     log(f"{name}: first stage {a.first} (d {d}); {sum(p.numel() for p in params) / 1e6:.2f}M parameters")
@@ -806,11 +900,28 @@ def train_set(name: str, a, lists: Lists, out: Path, dev: str) -> None:
 
 
 def _need_peft() -> None:
+    _drop_old_torchao()           # before peft is imported at all
     try:
         import peft  # noqa: F401  (only whether it is installed)
     except ImportError:
         log("installing peft")
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "peft"], check=True)
+
+
+def _drop_old_torchao() -> None:
+    """Kaggle's image has torchao 0.10 and an older peft that raises on any torchao below
+    0.16 when it builds LoRA layers (session F's RR@qwen died of it); newer peft only warns.
+    Nothing here uses torchao, so an old one is uninstalled before peft looks for it."""
+    from importlib import invalidate_caches, metadata
+    try:
+        v = metadata.version("torchao")
+    except metadata.PackageNotFoundError:
+        return
+    if tuple(int(x) for x in v.split(".")[:2] if x.isdigit()) >= (0, 16):
+        return
+    log(f"torchao {v} breaks peft's LoRA here; uninstalling it")
+    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"], check=True)
+    invalidate_caches()
 
 
 def main() -> None:

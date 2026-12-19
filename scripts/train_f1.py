@@ -302,6 +302,24 @@ PLANS = {
                                     "distill_sources": ["distill-mslatte", "distill-cand"],
                                     "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5,
                                     "swap_p": 0.2},
+        # Out-of-fold first stages (2026-12-19, reranker-plan.md "Session G"): the set models
+        # of session F read the first stage's scores on rows it trained on, which are better
+        # than on new text, and learned to trust them. These two arms are the small model's
+        # recipe (-vkd2), each trained without one half of the source tasks (--fold), so every
+        # training row gets vectors from a model that never saw it (train_rerank.py
+        # SET@small-oof): stacking with out-of-fold predictions.
+        "F1@all-kd-final-vkd2-oofA": {"pool_tasks": None, "holdout": True, "lr": 5e-5, "epochs": 10,
+                                      "teacher": ["F1@all-large-e8"], "kd_weight": 1.0,
+                                      "sel": {"active": None, "random": None}, "para": "graded",
+                                      "distill_sources": ["distill-mslatte", "distill-cand"],
+                                      "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5,
+                                      "fold": "A"},
+        "F1@all-kd-final-vkd2-oofB": {"pool_tasks": None, "holdout": True, "lr": 5e-5, "epochs": 10,
+                                      "teacher": ["F1@all-large-e8"], "kd_weight": 1.0,
+                                      "sel": {"active": None, "random": None}, "para": "graded",
+                                      "distill_sources": ["distill-mslatte", "distill-cand"],
+                                      "vlm_kd": ["train", "cand", "cand2"], "vlm_weight": 0.5,
+                                      "fold": "B"},
     },
     # Round 6b's A/B of the labels themselves (short: F1@1k's recipe, ~20 min each), EN rows
     # only so the arms hold the same kind of rows: the 1,000 VLM-reranked judged training
@@ -365,11 +383,19 @@ def _h(s: str) -> int:
     return int(hashlib.sha1(s.encode()).hexdigest()[:8], 16)
 
 
+def fold_of(q: dict) -> str:
+    """"A" or "B": half of the source tasks. A row's source task is the task it was made
+    from (orig_task_id: rewrites, minimal pairs, rewrites of adversarial tasks) or its own
+    task_id (pool rows and their translations share it), so every form of a task lands in
+    the same half. train_rerank.py has the same function."""
+    return "AB"[_h("oof:" + (q.get("orig_task_id") or q["task_id"])) % 2]
+
+
 class Data:
     def __init__(self, root: Path, pool_tasks, holdout: bool, smoke: bool, distill_sources=(),
                  para=None, teacher=None, sel=None, pool_langs=None, sel_only=False, mp=None,
                  adv=False, vlm_rows=(), vlm_only=None, vlm_n=None, vlm_kd=(), train_langs=None,
-                 vlm_kd_src=None, vlm_kd_n=None):
+                 vlm_kd_src=None, vlm_kd_n=None, fold=None):
         self.manifest = json.loads((root / "manifest.json").read_text())
         self.icons = read_jsonl(root / "icons.jsonl")
         self.docs = [self.manifest["passage_prefix"] + r["doc"] for r in self.icons]
@@ -495,6 +521,16 @@ class Data:
             self.vlm_list_rows = sum(1 for q in self.pool if q.get("vlm_list"))
         if self.distill and teacher is None:
             raise SystemExit("distillation rows need a teacher (--teacher or the run's preset)")
+        # --fold: leave out one half of the source tasks (validation rows stay; the free signal,
+        # text made from the icon descriptions, is no task a reranker trains on, so it stays)
+        self.fold_dropped = 0
+        if fold:
+            n = len(self.pool) + len(self.distill)
+            self.pool = [q for q in self.pool if fold_of(q) != fold]
+            self.distill = [q for q in self.distill if fold_of(q) != fold]
+            self.fold_dropped = n - len(self.pool) - len(self.distill)
+            self.vlm_list_rows = sum(1 for q in self.pool if q.get("vlm_list"))
+            self.pool_task_count = sum(1 for t in keep if fold_of({"task_id": t}) != fold)
         if smoke:
             self.val = self.val[:200]
 
@@ -931,7 +967,7 @@ def train(name: str, pool_tasks, holdout: bool, a, data_root: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     data = Data(data_root, pool_tasks, holdout, a.smoke, a.distill_sources or (), a.para, teacher,
                 a.sel, a.pool_langs, a.sel_only, a.mp, a.adv, a.vlm_rows, a.vlm_only, a.vlm_n,
-                a.vlm_kd, a.train_langs, a.vlm_kd_src, a.vlm_kd_n)
+                a.vlm_kd, a.train_langs, a.vlm_kd_src, a.vlm_kd_n, a.fold)
     t_loss = teacher if a.kd_weight > 0 else None
     if getattr(a, "swap_p", 0) > 0:
         log(f"{name}: {data.build_swap(data_root, a.swap_mode)}")
@@ -942,7 +978,8 @@ def train(name: str, pool_tasks, holdout: bool, a, data_root: Path) -> None:
         + (f"; {data.mp_rows} minimal-pair rows ({data.mp_pairs} flips paired)" if a.mp else "")
         + (f"; {data.adv_rows} adversarial rows" if a.adv else "")
         + (f"; {sum(1 for q in data.pool if q.get('vlm_graded'))} VLM-graded rows" if a.vlm_rows else "")
-        + (f"; {data.vlm_list_rows} rows with a VLM list" if a.vlm_kd else ""))
+        + (f"; {data.vlm_list_rows} rows with a VLM list" if a.vlm_kd else "")
+        + (f"; fold {a.fold} left out ({data.fold_dropped} rows)" if a.fold else ""))
     if a.vlm_weight > 0 and not a.vlm_kd:
         raise SystemExit("--vlm-weight needs --vlm-kd")
     if a.pair_weight > 0 and a.mp != "pair":
@@ -1351,6 +1388,8 @@ def main() -> None:
                          "and teacher targets unchanged")
     ap.add_argument("--swap-mode", choices=["any", "misleading"], default="any",
                     help="misleading: only headings whose rows' top icon is no good icon of the row")
+    ap.add_argument("--fold", choices=["A", "B"], default=None,
+                    help="leave out this half of the source tasks (fold_of; out-of-fold first stages)")
     ap.add_argument("--max-passage-len", type=int, default=256)
     ap.add_argument("--evals-per-epoch", type=int, default=2)
     ap.add_argument("--patience", type=int, default=3)

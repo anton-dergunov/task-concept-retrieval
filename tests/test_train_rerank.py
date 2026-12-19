@@ -91,16 +91,74 @@ def test_set_model_fits_a_few_lists(attend):
 
 def test_group_keeps_a_best_icon_and_only_known_ones_when_masking():
     L = {"cands": list(range(20)), "grades": [-1.0] * 10 + [0.0] * 7 + [1.0, 3.0, 2.0],
-         "soft": [float(i) for i in range(20)]}
+         "soft": [float(i) for i in range(20)], "zsoft": [i / 10 for i in range(20)]}
     import random
     for seed in range(20):
         g = tr.group(L, Namespace(group=8, unknown="mask"), random.Random(seed))
         assert len(g["cands"]) == 8 and 18 in g["cands"]
         assert all(x >= 0 for x in g["grades"])
         assert all(L["grades"][c] == x for c, x in zip(g["cands"], g["grades"]))
+        assert all(L["zsoft"][c] == z for c, z in zip(g["cands"], g["zsoft"]))
     g = tr.group(L, Namespace(group=8, unknown="soft"), random.Random(0))
     assert len(g["cands"]) == 8 and 18 in g["cands"]
     short = {"cands": [1, 2], "grades": [3.0, 0.0], "soft": [1.0, 0.0]}
     assert tr.group(short, Namespace(group=8, unknown="mask"), random.Random(0)) == short
-    none = {"cands": [1, 2, 3], "grades": [-1.0] * 3, "soft": [0.0] * 3}
+    none = {"cands": [1, 2, 3], "grades": [-1.0] * 3, "soft": [0.0] * 3, "zsoft": [0.0] * 3}
     assert len(tr.group(none, Namespace(group=8, unknown="mask"), random.Random(0))["cands"]) == 2
+
+
+# --- session G: residual training, out-of-fold vectors ------------------------------------
+
+def test_residual_beta_gets_a_gradient_and_starts_as_the_first_stage():
+    """score = CE + β · z(first stage): with the CE at zero, the loss is ListNet of the first
+    stage's z-scores, and β learns from it."""
+    g = torch.tensor([[3., 0., 1., 0.]])
+    valid = torch.ones(1, 4, dtype=torch.bool)
+    zs = torch.tensor([[1.5, -1.0, 0.3, -0.8]])
+    ce = torch.zeros(1, 4, requires_grad=True)
+    beta = torch.nn.Parameter(torch.tensor(1.0))
+    ln, _ = tr.list_loss(ce + beta * zs, g, valid, None, _args())
+    ref, _ = tr.list_loss(zs, g, valid, None, _args())
+    assert torch.allclose(ln, ref)
+    ln.backward()
+    assert beta.grad is not None and beta.grad.item() != 0 and torch.all(ce.grad != 0)
+
+
+def test_fold_keeps_every_form_of_a_task_together_and_matches_train_f1():
+    spec = importlib.util.spec_from_file_location(
+        "train_f1", Path(__file__).resolve().parents[1] / "scripts" / "train_f1.py")
+    f1 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(f1)
+    rows = [{"task_id": f"t{i}"} for i in range(400)]
+    folds = [tr.fold_of(q) for q in rows]
+    assert folds == [f1.fold_of(q) for q in rows]
+    assert 150 < folds.count("A") < 250 and set(folds) == {"A", "B"}
+    for q in rows[:50]:   # a rewrite / minimal pair / translation follows its source task
+        assert tr.fold_of({"task_id": "para-x-" + q["task_id"], "orig_task_id": q["task_id"]}) == tr.fold_of(q)
+        assert tr.fold_of({"task_id": q["task_id"], "orig_task_id": None}) == tr.fold_of(q)
+
+
+def test_set_data_reads_each_rows_own_icon_matrix():
+    """Out-of-fold vectors: row 7 comes from model 1, so its candidates and their vectors are
+    model 1's (whose icon 2 is the query's closest), not model 0's."""
+    d, n = 4, 30
+    gen = torch.Generator().manual_seed(0)
+    I0 = torch.nn.functional.normalize(torch.randn(n, d, generator=gen), dim=-1)
+    I1 = torch.nn.functional.normalize(torch.randn(n, d, generator=gen), dim=-1)
+    q = torch.nn.functional.normalize(torch.randn(2, d, generator=gen), dim=-1)
+    I1[2] = q[1]                                   # model 1's best icon for row 7
+    vec = {"rows": [5, 7], "qt": q.numpy(), "qp": q.numpy(),
+           "icons": torch.stack([I0, I1]).numpy(), "which": [0, 1]}
+
+    class _Lists:
+        @staticmethod
+        def known(q):
+            return {}
+
+    data = tr.SetData(_Lists(), vec, "cpu")
+    qt, qp, E, s, valid, g, cands = data.batch([{"_i": 5}, {"_i": 7}])
+    assert cands[1, 0].item() == 2
+    assert torch.allclose(E[1], I1[cands[1]]) and torch.allclose(E[0], I0[cands[0]])
+    assert torch.allclose(s[1, 0, 2], torch.tensor(1.0), atol=1e-5)
+    one = tr.SetData(_Lists(), {"rows": [5], "qt": q[:1].numpy(), "qp": q[:1].numpy(), "icons": I0.numpy()}, "cpu")
+    assert torch.equal(one.batch([{"_i": 5}])[6], cands[:1])

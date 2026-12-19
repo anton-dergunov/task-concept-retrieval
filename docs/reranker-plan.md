@@ -223,3 +223,82 @@ first stage on the same tasks), and on full dev only if one wins. In the 30-row 
 tests the zero-shot rerankers were far below the first stage (mMiniLM 0.31, Qwen 0.45
 against 0.53 on val): rerankers trained on web search do not know what makes a good
 icon, so fine-tuning is the experiment.
+
+## 8. Session F results (2026-12-18/19)
+
+Session F ran on account 2 (~4 h). Eight of nine arms finished; RR@qwen died at start (Kaggle's
+torchao 0.10 makes its older peft raise when it builds LoRA layers). Scored on the Mac
+(`rerank_round7_score.sh`; `results/rerank/2026-12-19.md`).
+
+**Validation on Kaggle** (pool val rows, the deployed big model's top 20; its own order 0.633,
+0.620 on bge's 600):
+
+| arm | base (untrained) | best nDCG@5 | at |
+|---|---:|---:|---|
+| RR@bge | 0.399 | 0.559 | the last of 4 evaluations (1 epoch, 120 min; +0.002 over the third) |
+| RR@mini / -soft / -vlm | 0.368 | 0.512 / 0.565 / 0.510 | epoch 1.5 / 1.75 / 1.75 of 2–3 |
+| SET@large / -nofs / PW@large | 0.633 (= first stage) | 0.622 / 0.614 / 0.620 | every trained epoch below base |
+| SET@small | 0.596 | 0.586 | every trained epoch below base |
+
+**Silver dev** (gold + g1–g6, 3,230 tasks; bge on the fixed 1,000-task subset, where the first
+stage has 0.663). "Blended" = w × the reranker's z-scores + (1 − w) × the first stage's,
+within the list. The weight is chosen on one half of dev and scored on the other, then the
+halves swap (`rerank_eval.py sweep`, stored as `~bcv`), so these are held-out numbers. The
+chosen weights were 0.3–0.5.
+
+| method | alone nDCG@5 | Δ alone | blended nDCG@5 | Δ blended [95%] | hit@1 blended |
+|---|---:|---:|---:|---:|---:|
+| first stage (pfuse-max) | 0.661 | — | — | — | 0.782 |
+| RR0@mini (untrained) | 0.415 | −0.245 | 0.661 | +0.000 | 0.782 |
+| RR@mini | 0.559 | −0.101 | 0.676 | +0.015 [+0.012, +0.018] | 0.809 |
+| RR@mini-vlm | 0.562 | −0.099 | 0.675 | +0.014 [+0.011, +0.017] | 0.801 |
+| RR@mini-soft | 0.590 | −0.071 | 0.678 | +0.017 [+0.014, +0.021] | 0.810 |
+| RR@bge (1k) | 0.614 | −0.049 | 0.684 | +0.021 [+0.015, +0.027] | 0.812 |
+| SET@large / -nofs / PW@large | 0.661 / 0.652 / 0.658 | −0.000 / −0.009 / −0.002 | — | — | — |
+| SET@small (vs the small model's 0.602) | 0.598 | −0.004 | — | — | — |
+
+The blend gains hold on every set (mini-soft: Personal +0.013, Realistic +0.021, Public
++0.029). Blending bge and mini-soft together with the first stage gives +0.023, no more than
+bge alone. CPU latency per task (4 threads, 20 pairs in one batch): set model 1.2 ms, mMiniLM
+0.47 s (1.1 GB RSS), bge 4.3 s (2.2 GB).
+
+What it shows:
+
+- **Alone, no cross-encoder reaches the dual encoder.** Fine-tuning lifts mMiniLM from 0.415
+  to 0.56–0.59 and bge to 0.61, and the curves flatten within about an epoch. The first stage
+  has trained for 10 epochs on more than 100k rows, distilled from several teachers. A
+  cross-encoder starts from web search and sees 16.7k VLM lists and a few thousand judge lists
+  per epoch.
+- **But its errors are different, so a blend wins:** +0.015 to +0.021 nDCG@5 and about three
+  points of hit@1 (0.782 → 0.81), held out. The untrained model adds nothing, so the
+  complementary signal comes from fine-tuning. bge (568M) buys only ~0.005 over mMiniLM
+  (118M) in the blend, at 9× the latency, and two rerankers add no more than one.
+- **Data and target ablations hardly matter in the blend.** The judge lists add nothing over
+  the VLM lists (-vlm 0.675 vs 0.676). Soft targets help a lot alone (+0.031) and little
+  blended (+0.002): they pull the cross-encoder towards the first stage, which the blend
+  already provides.
+- **The set models learned nothing that transfers.** Every trained epoch scored below the
+  untrained model (which equals the first stage) on val, and on dev they tie or lose. The
+  likely reason is the known risk noted in §7: the first stage trained on these rows, so its
+  vectors and scores are better on them than on new text. A model reading them learns to
+  trust them, and the residual left in the labels is mostly noise. Without the score features
+  (-nofs) it does worse, and without attention (PW) no better. Session G tests this directly.
+- Over the VLM's own 20 icons, mMiniLM scores 0.570, against the VLM's 0.808 and
+  F1@all-large-all3k's own order at 0.612. The VLM reads the glyph and the text cross-encoder
+  does not.
+
+## 9. Session G (prepared 2026-12-19)
+
+Four arms the author chose after session F:
+
+| arm | what it asks |
+|---|---|
+| RR@qwen | the failed arm, with the torchao fix: does an LLM reranker add more to the blend than an encoder? |
+| RR@mini-res | train the correction directly: score = CE + β · z(first stage score), β learnt (init 1, its own learning rate 1e-2), instead of blending afterwards. The training lists use the shipped teacher's z-scores (F1@all-large-all3k), and val and dev use the deployed first stage's. Compare with RR@mini~bcv. If the first stage's scores are inflated on training rows, β grows and the CE learns little: the same trap as the set models, now visible in one number. |
+| RR@bge-soft | bge with soft targets and a second epoch (its first was still rising slightly). Expect little in the blend (soft gave +0.002 there). |
+| SET@small-oof | stacking with out-of-fold predictions: two small first stages (the -vkd2 recipe), each trained without one half of the source tasks (`train_f1.py --fold`; a task's translations, rewrites and minimal pairs go with it; the free signal, made from icon descriptions, stays whole). Every training row of the set model gets vectors from the model that never saw it. Val rows and dev use the full small model, as at test time. If SET@small-oof beats SET@small and the first stage on val, inflation was the problem. |
+
+Caveats: the fold models still learn from teachers trained on everything (an indirect leak),
+and a half-data model is weaker than the full one the set model reads at test time. Both
+make the test conservative. Scoring: `rerank_round7_score.sh` (SET@small-oof and RR@mini-res
+on full dev, RR@bge-soft and RR@qwen on the 1k subset; `sweep` blends all of them).

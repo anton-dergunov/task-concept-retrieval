@@ -5,6 +5,7 @@
     python scripts/rerank_eval.py first [--first F1@all-large-para-all3k-vkd2]   # top 20 per dev task
     python scripts/rerank_eval.py check --model RR0@bge [--n 30]       # MPS scores = CPU scores?
     python scripts/rerank_eval.py score --model RR@bge [--cands first|vlm] [--device mps]
+    python scripts/rerank_eval.py sweep [--model RR@bge]               # blend weight, chosen on held-out halves
     python scripts/rerank_eval.py latency --model RR@bge [--n 30] [--device cpu]
     python scripts/rerank_eval.py report                               # results/rerank/<date>.md
 
@@ -302,6 +303,7 @@ def cmd_score(a) -> None:
                     fc.flush()
                     done += 1
                 s = [have[c] for c in cand]
+            s = list(final_scores(info, np.array(s, dtype=float), np.array(first_s, dtype=float)))
             if a.blend:
                 s = list(blend(np.array(s), np.array(first_s, dtype=float), a.blend))
             order = np.argsort(-np.asarray(s), kind="stable")
@@ -341,10 +343,90 @@ def subset(rows: list, n: int) -> list:
     return out
 
 
+def zscore(x: np.ndarray) -> np.ndarray:
+    return (x - x.mean()) / (x.std() + 1e-9)
+
+
 def blend(s: np.ndarray, f: np.ndarray, w: float) -> np.ndarray:
     """w × the reranker's z-scores + (1 - w) × the first stage's, within the list."""
-    z = lambda x: (x - x.mean()) / (x.std() + 1e-9)  # noqa: E731
-    return w * z(s) + (1 - w) * z(f)
+    return w * zscore(s) + (1 - w) * zscore(f)
+
+
+def final_scores(info: dict, raw: np.ndarray, f: np.ndarray) -> np.ndarray:
+    """A model's score for a list: the raw pair scores, plus β × the first stage's z-scores
+    for a residual run (trained as a correction to the first stage, rr_meta "beta")."""
+    if info.get("residual"):
+        return raw + info["beta"] * zscore(f)
+    return raw
+
+
+# --- the blend weight, chosen honestly ---------------------------------------------------
+
+GRID = [round(float(w), 2) for w in np.arange(0.05, 0.751, 0.05)]
+
+
+def half_of(task_id: str) -> int:
+    import hashlib
+    return int(hashlib.sha1(f"rr-fold:{task_id}".encode()).hexdigest(), 16) % 2
+
+
+def cmd_sweep(a) -> None:
+    """For each cached cross-encoder: blend it with the first stage at each weight in GRID.
+    The weight is chosen on one half of the dev tasks and scored on the other (then the
+    halves swap), so the stored ranking <label>~bcv is an honest held-out number; the
+    in-sample best weight is printed beside it for reference. Uses the pair cache only."""
+    from grade_unjudged import stored
+    rows, _ = load_first(FIRST)
+    tasks, golds = dev_tasks()
+    models = [a.model] if a.model else sorted(
+        p.stem.replace("-", "@", 1) for p in CACHE.glob("RR*.jsonl"))
+    folder = stored(f"{FIRST}.v2+pfuse-max").parent
+    for model in models:
+        info = model_info(model)
+        if info["kind"] not in ("ce", "qwen"):
+            continue
+        cache = load_cache(model)
+        lists = [r for r in rows if all(c in cache.get(r["task_id"], {}) for c in r["top"])]
+        if not lists:
+            print(f"{model}: nothing cached", file=sys.stderr)
+            continue
+        key = lambda r: f"{r['dataset']}/{r['task_id']}"  # noqa: E731
+
+        def metrics(r, w):
+            cand, f = r["top"], np.array(r["fused"], float)
+            s = f if w == 0 else blend(final_scores(info, np.array([cache[r["task_id"]][c] for c in cand]), f), f, w)
+            order = np.argsort(-s, kind="stable")
+            return silver.task_metrics(golds[r["dataset"]][r["task_id"]], [cand[i] for i in order]), order
+
+        per_w = {w: {key(r): metrics(r, w)[0] for r in lists} for w in [0.0] + GRID}
+        mean = lambda pt, ks: np.mean([pt[k]["ndcg5"] for k in ks])  # noqa: E731
+        halves = [[key(r) for r in lists if half_of(r["task_id"]) == h] for h in (0, 1)]
+        chosen = [max(GRID, key=lambda w: mean(per_w[w], halves[1 - h])) for h in (0, 1)]
+        cv = {k: per_w[chosen[h]][k] for h in (0, 1) for k in halves[h]}
+        best = max(GRID, key=lambda w: mean(per_w[w], list(per_w[0.0])))
+        suffix = f"~sub{len(lists)}" if len(lists) < len(rows) else ""
+        label = f"{label_of(model, 'first')}~bcv{suffix}"
+        out = []
+        for r in lists:
+            w = chosen[half_of(r["task_id"])]
+            _, order = metrics(r, w)
+            cand = r["top"]
+            out.append({"task_id": r["task_id"], "dataset": r["dataset"], "top": [cand[i] for i in order[:10]],
+                        "scores": [], "signal": 0.0, "w": w})
+        write_jsonl(folder / f"{label}.jsonl", out)
+        p = silver.paired(cv, per_w[0.0])
+        g = silver.aggregate(cv)
+        curve = " ".join(f"{w}:{mean(per_w[w], list(per_w[0.0])):.4f}" for w in GRID)
+        print(f"{label}: weights chosen per half {chosen}; held-out nDCG@5 {g['ndcg5']:.4f} hit@1 "
+              f"{g['hit1']:.4f}, Δ {p['d_ndcg5']:+.4f} [{p['d_ndcg5_ci'][0]:+.4f}, {p['d_ndcg5_ci'][1]:+.4f}] "
+              f"vs the first stage's {mean(per_w[0.0], list(per_w[0.0])):.4f} over {g['n']} tasks; "
+              f"in-sample best w {best} ({mean(per_w[best], list(per_w[0.0])):.4f})\n  curve {curve}",
+              file=sys.stderr)
+        OUT.mkdir(parents=True, exist_ok=True)
+        with open(OUT / "sweep.jsonl", "a", encoding="utf-8") as fs:
+            fs.write(json.dumps({"label": label, "n": g["n"], "chosen": chosen, "best": best,
+                                 "ndcg5": round(g["ndcg5"], 4), "hit1": round(g["hit1"], 4), "vs_first": p,
+                                 "date": date.today().isoformat()}) + "\n")
 
 
 # --- checks and latency ------------------------------------------------------------------
@@ -429,7 +511,8 @@ def cmd_report(a) -> None:
              f"Silver dev, gold = judge + {', '.join(EXTRA)}. Δ against the first stage on the same "
              f"tasks (bootstrap 95%), hit@1 wins / losses. pfuse-max: {FIRST}'s top 20 (title and parent "
              f"views fused by max; a set model on the small model: F1@all-kd-final-vkd2's); vlm20: the VLM's 20 icons "
-             f"({VLM_FIRST}'s top 20). Aggregates only.", "",
+             f"({VLM_FIRST}'s top 20). ~bcv: the reranker's and the first stage's z-scores blended, the weight "
+             f"chosen on the other half of dev (`sweep`; held out); ~sub<n>: the fixed subset. Aggregates only.", "",
              "| method | n | nDCG@5 | hit@1 | hit@1 ub | judged@1 | Δ nDCG@5 vs first stage | hit@1 w / l |",
              "|---|---:|---:|---:|---:|---:|---:|---:|"]
     rows = [(f"{FIRST}.v2+pfuse-max", base["pfuse-max"], None), ("F1@all-kd-final-vkd2.v2+pfuse-max", small, None),
@@ -473,7 +556,7 @@ def cmd_report(a) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["first", "check", "score", "latency", "report"])
+    ap.add_argument("cmd", choices=["first", "check", "score", "sweep", "latency", "report"])
     ap.add_argument("--first", default=FIRST, help="first stage for `first` and the cross-encoders")
     ap.add_argument("--model", help="RR@x, SET@x, PW@x, RR0@mini|bge|qwen, or ID")
     ap.add_argument("--cands", default="first", choices=["first", "vlm"])
@@ -489,8 +572,8 @@ def main() -> None:
         a.device = "cpu" if a.cmd == "latency" else "mps"
     if a.cmd in ("check", "score", "latency") and not a.model:
         ap.error(f"{a.cmd} needs --model")
-    {"first": cmd_first, "check": cmd_check, "score": cmd_score, "latency": cmd_latency,
-     "report": cmd_report}[a.cmd](a)
+    {"first": cmd_first, "check": cmd_check, "score": cmd_score, "sweep": cmd_sweep,
+     "latency": cmd_latency, "report": cmd_report}[a.cmd](a)
 
 
 if __name__ == "__main__":
