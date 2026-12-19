@@ -105,6 +105,10 @@ PRESETS = {
     # stage, blended with it every one won. -res learns the correction to the first stage
     # directly (score = CE + β · the first stage's z-score); -soft on bge with a second epoch.
     "RR@mini-res": {**_MINI, "residual": True},
+    # session H: Qwen with the dtype fix, with masked and with soft unknowns
+    "RR@qwen-soft": {"kind": "qwen", "model": "Qwen/Qwen3-Reranker-0.6B", "lr": 2e-4, "epochs": 1,
+                     "lists": 4, "judge_per_epoch": 0, "checkpointing": True, "lora": 16, "val_n": 600,
+                     "unknown": "soft"},
     "RR@bge-soft": {"kind": "ce", "model": "BAAI/bge-reranker-v2-m3", "lr": 1e-5, "epochs": 2,
                     "lists": 4, "judge_per_epoch": 4000, "checkpointing": True, "val_n": 600,
                     "unknown": "soft"},
@@ -337,6 +341,7 @@ class PairScorer:
         from transformers import AutoTokenizer
         self.kind, self.device, self.a = a.kind, device, a
         self.amp = device == "cuda"
+        self.amp_ctx = lambda: torch.autocast("cuda", dtype=torch.float16)   # a test swaps in CPU bf16
         src = a.init or a.model
         if self.kind == "qwen":
             from transformers import AutoModelForCausalLM
@@ -378,7 +383,7 @@ class PairScorer:
 
     def __call__(self, texts: list, icons: list) -> torch.Tensor:
         a = self.a
-        ctx = torch.autocast("cuda", dtype=torch.float16) if self.amp else contextlib.nullcontext()
+        ctx = self.amp_ctx() if self.amp else contextlib.nullcontext()
         if self.kind == "qwen":
             inp = [f"{self.prefix}<Instruct>: {QWEN_INSTRUCTION}\n<Query>: {t}\n<Document>: {self.docs[i]}{QWEN_SUFFIX}"
                    for t, i in zip(texts, icons)]
@@ -386,8 +391,10 @@ class PairScorer:
             enc = self.tok(inp, padding=True, return_tensors="pt").to(self.device)
             with ctx:
                 h = self.lm.model(**enc).last_hidden_state[:, -1]
-                w = self.lm.lm_head.weight
-                return (h.float() @ (w[self.yes] - w[self.no]).float())
+            # logit(yes) - logit(no) in fp32, outside autocast: inside it the matmul runs in
+            # fp16 whatever its inputs, and Half scores crashed session G's step_fn
+            w = self.lm.lm_head.weight
+            return h.float() @ (w[self.yes] - w[self.no]).float()
         enc = self.tok(texts, [self.docs[i] for i in icons], padding=True, truncation="only_second",
                        max_length=a.max_len, return_tensors="pt").to(self.device)
         with ctx:
@@ -809,7 +816,7 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
         for li, x in enumerate(Ls):
             for t, i in enumerate(x["cands"]):
                 texts.append(x["text"]); icons.append(i); pos.append((li, t))
-        s_flat = scorer(texts, icons)
+        s_flat = scorer(texts, icons).float()     # the loss in fp32, whatever autocast gave
         s = torch.zeros(len(Ls), L, device=dev)
         idx = torch.tensor([li * L + t for li, t in pos], device=dev)
         s = s.view(-1).index_put((idx,), s_flat).view(len(Ls), L)
@@ -900,12 +907,17 @@ def train_set(name: str, a, lists: Lists, out: Path, dev: str) -> None:
 
 
 def _need_peft() -> None:
-    _drop_old_torchao()           # before peft is imported at all
-    try:
-        import peft  # noqa: F401  (only whether it is installed)
-    except ImportError:
-        log("installing peft")
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "peft"], check=True)
+    # one GPU queue at a time: two Qwen runs start together in session H, and two pips
+    # changing the same site-packages at once can fail or leave it half-changed
+    import fcntl
+    with open("/tmp/train_rerank_pip.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _drop_old_torchao()           # before peft is imported at all
+        try:
+            import peft  # noqa: F401  (only whether it is installed)
+        except ImportError:
+            log("installing peft")
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "peft"], check=True)
 
 
 def _drop_old_torchao() -> None:

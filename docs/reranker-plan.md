@@ -287,7 +287,7 @@ What it shows:
   F1@all-large-all3k's own order at 0.612. The VLM reads the glyph and the text cross-encoder
   does not.
 
-## 9. Session G (prepared 2026-12-19)
+## 9. Session G (prepared and run 2026-12-19)
 
 Four arms the author chose after session F:
 
@@ -302,3 +302,128 @@ Caveats: the fold models still learn from teachers trained on everything (an ind
 and a half-data model is weaker than the full one the set model reads at test time. Both
 make the test conservative. Scoring: `rerank_round7_score.sh` (SET@small-oof and RR@mini-res
 on full dev, RR@bge-soft and RR@qwen on the 1k subset; `sweep` blends all of them).
+
+### Results
+
+Session G ran on account 2 (~6.5 h of runs; GPU 0 sat idle for the last 4.6 h after RR@qwen failed). Three of the four arms finished. RR@qwen got
+past the torchao problem and through its base evaluation, then died at its first training step:
+Qwen's scores came back in fp16, and writing them into the fp32 score table failed
+(`index_put`: Float vs Half). The yes − no projection was written with `.float()` on both sides,
+but it ran inside `torch.autocast`, which casts every matmul to fp16 whatever its inputs. Fixed
+for session H (§10): the projection now runs after autocast, and the step casts too. A CPU test
+under bf16 autocast reproduces the old dtype and passes with the fix. Scored on the Mac
+(`rerank_round7_score.sh`; `results/rerank/2026-12-19.md`).
+
+**Validation on Kaggle** (pool val rows, the deployed big model's top 20; its own order 0.633,
+0.620 on the 600 rows bge and Qwen use):
+
+| arm | base (untrained) | best nDCG@5 | at |
+|---|---:|---:|---|
+| RR@qwen | 0.445 | — | failed at step 1 (above); the best untrained base of the three (mMiniLM 0.368, bge 0.399) |
+| RR@mini-res | 0.578 (CE + 1 × z) | 0.620 | epoch 0.75 of 2, then down to 0.603; β 1 → 0.32 in the first quarter epoch, ~0.28 after |
+| RR@bge-soft | 0.399 | 0.601 | the end of epoch 2, still rising (0.596 → 0.601 over the last quarter); bge after its 1 epoch: 0.559 |
+| SET@small-oof | 0.596 (= the small first stage) | 0.559 | epoch 1, then lower every epoch (0.494 at epoch 5); SET@small: 0.586 |
+
+The two fold models (`F1@all-kd-final-vkd2-oofA/-oofB`, half of the pool each) reach 0.548 and
+0.541 on F1's own val, against the full small model's 0.582.
+
+**Silver dev** (as in §8; bge on the 1,000-task subset, where the first stage has 0.663; blend
+weight chosen on held-out halves):
+
+| method | alone nDCG@5 | Δ alone | blended nDCG@5 | Δ blended [95%] | w chosen | hit@1 blended |
+|---|---:|---:|---:|---:|---|---:|
+| first stage (pfuse-max) | 0.661 | — | — | — | — | 0.782 |
+| RR@mini (§8) | 0.559 | −0.101 | 0.676 | +0.015 [+0.012, +0.018] | 0.30 / 0.35 | 0.809 |
+| RR@mini-soft (§8) | 0.590 | −0.071 | 0.678 | +0.017 [+0.014, +0.021] | 0.40 / 0.35 | 0.810 |
+| **RR@mini-res** | 0.653 | −0.008 | 0.669 | +0.008 [+0.006, +0.011] | 0.50 / 0.30 | 0.795 |
+| RR@bge (1k, §8) | 0.614 | −0.049 | 0.684 | +0.021 [+0.015, +0.027] | | 0.812 |
+| **RR@bge-soft** (1k) | 0.647 | −0.015 | 0.688 | +0.025 [+0.018, +0.033] | 0.50 / 0.55 | 0.812 |
+| SET@small (vs the small model's 0.602) | 0.598 | −0.004 | — | — | — | — |
+| **SET@small-oof** (vs 0.602) | 0.568 | −0.034 | — | — | — | — |
+
+On the same 1,000 tasks, bge-soft's blend beats mini-soft's by +0.007 nDCG@5 [+0.001, +0.013]
+(Realistic +0.025), with no hit@1 gain (34 tasks won, 39 lost; `silver_paired.py`).
+
+To read β, the pair caches give two more numbers. The CE scores' spread within a list (median
+std): mini-res 0.21, mini 0.43, mini-soft 0.54. Their mean correlation with the first stage's
+fused score: mini-res 0.24, mini 0.41, mini-vlm 0.42, mini-soft 0.48.
+
+### What it shows
+
+- **Training the correction directly loses to blending afterwards.** β did not grow, which the
+  inflation trap predicted. It fell to 0.28 while the CE's spread halved, so mini-res puts a
+  median share of 0.57 on the first stage (β / (β + σ_CE), IQR 0.51–0.61). The held-out sweep
+  picks 0.65–0.70 for RR@mini. The CE part did become what it was meant to be: a correction,
+  the least correlated with the first stage of all the CEs (0.24). Alone it comes closest to
+  the first stage (0.653). Yet blended it adds half as much as RR@mini (+0.008 vs +0.015), and
+  re-blending it at test time wants even more first stage (w 0.3–0.5 on the composite). The
+  reason is the base it learnt against. The training lists carry the shipped teacher's
+  z-scores (F1@all-large-all3k, 0.612 on dev); val and dev carry the deployed first stage's
+  (0.661). So the CE learnt to fix a weaker model's mistakes, and β was fitted to that weaker
+  partner. The obvious fix is a trap: ship the deployed model's own scores for the training
+  rows, but it trained on those rows, so its scores there are inflated. Residual training is
+  stuck between a mismatched base and an inflated one. A blend fitted afterwards, on held-out
+  dev against the base it will meet at test, avoids both. **The lesson: fit a combiner against
+  the model it will be combined with at test time.** This says nothing for inflation either:
+  inflated training scores would have pushed β up, and it came out lower than dev wants.
+- **SET@small-oof did not test inflation; it hit a different wall.** It is worse than
+  SET@small, and worse each epoch. The set model reads raw icon vectors and the query × icon
+  products (`SetData.batch`), not only scores. Out-of-fold training mixed two fold models'
+  vector spaces, and val and dev read a third, the full model's. Encoders fine-tuned
+  separately do not share coordinates, even from the same starting weights. Out-of-fold
+  stacking is made for scalar predictions; applied to representations it creates a train/test
+  shift, which the model learns more of the longer it trains. The fold models are also weaker
+  (0.548 / 0.541 vs 0.582), so the set model also learns to trust the first stage less than the
+  full model deserves. Whether inflation is why SET@small fails stays open. A clean test needs
+  features that mean the same in every model: per-list z-scores, ranks, the agreement of the
+  title and parent views (§10, item 3).
+- **"The residual is mostly noise" (§8) was wrong.** The judge as a method reaches 0.888 and the
+  VLM 0.808 against the first stage's 0.661, so there is a lot left to learn. The set models'
+  inputs do not carry it. A second stage has to see something the first did not: the tokens of
+  task and icon together (the cross-encoders, which all help in the blend), or the glyph (the
+  VLM, far ahead of everything text-only).
+- **bge-soft: the soft-target pattern again.** Soft targets (plus the second epoch: the two are
+  confounded) lift bge a lot alone (0.614 → 0.647) and little blended (+0.004), as with
+  mMiniLM (+0.031 alone, +0.002 blended). The better a reranker is alone, the more weight
+  the blend gives it (0.50–0.55 for bge-soft, 0.30–0.40 for the mMiniLM arms). bge-soft is
+  the best blend so far, but only by 0.007 over mini-soft on the same tasks, at 9× the latency
+  (4.3 s vs 0.47 s on CPU) and twice the memory.
+- **Qwen: no answer yet.** Its untrained base is the best of the three, which is promising for
+  an LLM reranker, but whether it adds more to the blend than an encoder is session H's question.
+
+## 10. What next (2026-12-19)
+
+1. **Session H (Kaggle, ~4.5 h, both GPUs in parallel).** RR@qwen with the fix on GPU 0,
+   RR@qwen-soft (unknown icons get the teacher's soft targets, as bge-soft did) on GPU 1. If
+   the fix were incomplete, both would fail within ~10 min, at the first step. Cells in
+   [kaggle-next-session.md](kaggle-next-session.md). Scored on the 1k subset, blended, and set
+   against mini-soft and bge-soft.
+2. **The newest models in Emacs.** The agenda still runs F1@all-large-all3k (2026-11-22) with
+   one view. Next: the first stage F1@all-large-para-all3k-vkd2, its two views fused by max,
+   blended with RR@mini-soft (w ≈ 0.4), and the gate refitted on the blend. The runner
+   (agentic-org-planner) learns a second ONNX graph. The work is in a fresh session, from
+   [export-blend-handoff.md](export-blend-handoff.md). Default reranker: mini-soft. bge-soft
+   only if scoring on full dev (~2 h of MPS) confirms it and its 4.3 s per task is accepted.
+   Qwen if session H beats both.
+3. **The clean inflation test, as a learned blend** (Mac CPU, seconds; good as an author
+   exercise in PyTorch). It is a small listwise model (ListNet) over per-candidate scalar
+   features:
+   - the first stage's z-scores (title, parent, fused);
+   - the rank;
+   - whether the two views agree;
+   - optionally the cross-encoders' z-scores.
+
+   It is cross-fitted on dev halves, like the sweep. Two uses:
+   - (a) Train it on pool rows with the fold models' z-scores (scalars mean the same across
+     models), then score dev with the full model's. If it beats the first stage, inflation
+     was what sank the set models.
+   - (b) On dev with mini-soft + bge-soft + Qwen, it replaces the grid-searched weight and
+     may combine several rerankers where a plain average did not (§8: +0.023, no more than
+     bge alone).
+4. **Further, in the author's order when picked up** (each is a self-contained exercise):
+   - **A glyph-aware second stage.** The text CE reaches 0.570 on the VLM's lists, against the
+     VLM's 0.808: the gap is the glyph. Options: give the CE I1 glyph vectors as a feature, or
+     train a small image-text reranker on the VLM's lists.
+   - **Late interaction** (Design B, §3), never built.
+   - **A gate from the CE's BCE head** instead of the blend's z-margin, once human labels
+     exist.

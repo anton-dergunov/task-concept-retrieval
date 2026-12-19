@@ -6,7 +6,7 @@
 # finished tasks come from the pair cache (.cache/tcr/rerank/), so models scored before cost
 # only their loading. Log: data/private/rerank/score.log
 #
-#   bash scripts/rerank_round7_score.sh            # everything (session G's new arms: ~3 h, mostly MPS)
+#   bash scripts/rerank_round7_score.sh            # everything (session H: the two Qwen arms, ~3.5 h, mostly MPS)
 #   bash scripts/rerank_round7_score.sh cheap      # skip the slow models (bge, Qwen)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -29,7 +29,7 @@ score RR@mini --cands vlm            # the VLM's own 20 icons: direct comparison
 for m in RR@mini SET@large; do score "$m" --subset 1000; done   # the slow models' tasks
 if [ "${1:-all}" != "cheap" ]; then
   # slow: a fixed 1,000-task subset (bge ~45 min, Qwen ~1.7 h on MPS); full dev only for a winner
-  for m in RR@bge RR@bge-soft RR@qwen; do score "$m" --subset 1000; done
+  for m in RR@bge RR@bge-soft RR@qwen RR@qwen-soft; do score "$m" --subset 1000; done
   # deployment cost: CPU, 4 threads, a task's 20 pairs in one batch (once per model)
   for m in SET@large RR@mini RR@bge RR@qwen; do
     if have "$m" && ! grep -qs "\"model\": \"$m\"" results/rerank/latency.jsonl; then run latency --model "$m" --n 10; fi
