@@ -393,11 +393,32 @@ fused score: mini-res 0.24, mini 0.41, mini-vlm 0.42, mini-soft 0.48.
 
 ## 10. What next (2026-12-19)
 
-1. **Session H (Kaggle, ~4.5 h, both GPUs in parallel).** RR@qwen with the fix on GPU 0,
-   RR@qwen-soft (unknown icons get the teacher's soft targets, as bge-soft did) on GPU 1. If
-   the fix were incomplete, both would fail within ~10 min, at the first step. Cells in
-   [kaggle-next-session.md](kaggle-next-session.md). Scored on the 1k subset, blended, and set
-   against mini-soft and bge-soft.
+1. **Session H (Kaggle, both GPUs in parallel): ran 2026-12-19/20, both runs diverged.**
+   RR@qwen with the dtype fix on GPU 0, RR@qwen-soft (unknown icons get the teacher's soft
+   targets, as bge-soft did) on GPU 1. The dtype fix held: both trained, at 4.7 s per step.
+   By the first evaluation (step 1044, a quarter epoch) val nDCG@5 had risen from the
+   untrained 0.445 to **0.522** (mask) and **0.535** (soft). For comparison, RR@mini reached
+   0.512 only after 1.5 epochs, mini-soft 0.565 after 1.75, and bge 0.559 after one epoch,
+   so Qwen was learning faster than any of them. Then the BCE term jumped: 0.6 → 6.1 within
+   100 steps around step 700 (soft), 0.6 → 1.8–2.8 around step 1,200 (mask). ListNet stayed
+   flat at ~1.95. After 51 non-finite losses each run stopped itself, at steps ~1,450 and
+   ~1,750. The likely cause is fp16. Both loss terms are finite for finite scores, so the
+   scores themselves went non-finite. Qwen3 was trained in bf16, the T4 runs autocast in
+   fp16, and large activations overflow it. The BCE jump is the scores' absolute level
+   blowing up. ListNet does not see a common shift of all scores, so it did not move.
+   Nothing was saved: no run wrote done.json, `ks.finish()` returned early, and
+   `ks.end_session()` refused to end the session. So the best checkpoints (step 1044) were
+   lost, and the GPUs would have idled until morning.
+
+   **Session H2** reruns both arms with three changes (train_rerank.py, 2026-12-20). First,
+   a batch whose fp16 scores are not finite is scored again in fp32, and the run moves to
+   fp32 for good if that keeps happening or the AMP scaler's scale falls below 1. Second,
+   Qwen's BCE weight is 0: BCE is the only term that sees the absolute level, and nothing
+   uses it (the blend reads per-list z-scores, the gate the first stage's z). Third, the
+   learning rate is halved, 2e-4 → 1e-4. The step lines now log |s|, the scaler's scale,
+   skipped steps and fp32 retries. The session also saves and ends itself in any state
+   (f1-kaggle-run.md §3). Cells in [kaggle-next-session.md](kaggle-next-session.md).
+   Scored on the 1k subset, blended, and set against mini-soft and bge-soft.
 2. **The newest models in Emacs. Built 2026-12-19** (deployment.md "Format 2"): a format-2
    bundle, F1@all-large-para-all3k-vkd2 with two views fused by max + RR@mini-soft over its
    top 20, w 0.40 fitted on all of dev, the gate on the first stage's full-list z (best AUC

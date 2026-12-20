@@ -27,10 +27,13 @@ f1-dual-encoder.md.
 2026; an interactive session starts at once. So sessions run interactively:
 
 - Start the session, then *Run All* straight away: the 12 h limit counts from the start.
-- Keep the tab open and the Mac awake until the last cell has run.
-- When the last cell is done, **stop the session** (*Stop Session* / power button): the GPU
-  hours keep counting while it idles. Or add the optional cell 5, `ks.end_session()`,
-  which ends the session itself once the uploads are checked (§3).
+- **The session ends itself** (since 2026-12-20, after session H idled with nothing
+  saved): `ks.setup()` starts a watchdog that saves whatever exists, uploads it and stops
+  the session a few minutes after the queues end, or at a hard deadline, whatever state
+  the runs are in (§3). Nobody needs to be awake. The author's rule: an idle session costs
+  more than a lost run; a new session is always cheap.
+- Closing the tab or letting the Mac sleep does not stop an interactive session's code,
+  but keep the tab open for the first ~15 minutes to see the first checks.
 - An interactive session's `/kaggle/working` is lost when it ends; persistence (§4) does
   not bring back large files, so the bucket (§5) is what carries results and resumes.
 - Downloading from the *Output* pane in the browser is unreliable for large files (clicks
@@ -72,18 +75,13 @@ ks.run({0: ["--run <preset> --max-minutes 660 --state-at pause"], 1: ["--run <pr
 ```
 
 ```python
-# 4. Package and upload
-ks.finish()
-```
-
-```python
-# 5. Optional: check the uploads are in the bucket, then end the session (GPU hours stop)
-ks.end_session()
+# 4. Stop the queues, save everything, upload it, end the session (GPU hours stop)
+ks.wrap_up()
 ```
 
 What each does:
 
-- `setup(tag, vlm_sets, min_free_gb=15)` stops at once if the data is the wrong version
+- `setup(tag, vlm_sets, min_free_gb=15)` first starts the watchdog (below), then stops at once if the data is the wrong version
   (shipped teacher scores must match queries.jsonl; `vlm_sets` gives expected VLM list
   counts), if `/kaggle/working` lacks room, or if zstd cannot be installed. With the secret
   it writes, reads and deletes a test object in the bucket, so a broken upload shows in the
@@ -93,22 +91,37 @@ What each does:
   `/kaggle/working/gpu<n>.log`), and prints the last lines of each log after 5 minutes and
   then every 10. Interrupting the cell does not stop training: `ks.watch()` waits again,
   `ks.stop()` ends it.
-- `finish()` packs the runs finished in this session (best/, done.json, train_log; never
-  resume states) with the teacher scores and logs into `/kaggle/working/f1_runs.tar.zst`,
-  uploads it to `gs://<bucket>/f1/<tag>/`, uploads each paused run's whole directory to
-  `f1/paused/<run>.tar.zst` (with a record of its file sizes), and deletes the bucket's
-  paused copy of any run that has now finished. It prints the Mac command.
-  Every upload is checked: the bucket's copy must have the local file's size and MD5.
-  With nothing new and nothing paused (e.g. rerun in a later session on what persistence
-  brought back) it uploads nothing, so it cannot overwrite an unfetched archive.
+- `finish()` (= `save()`) packs every run directory that is new or changed since `setup()`,
+  whatever its state: finished (done.json), failed (failed.json: diverged, crashed, killed),
+  or with only best/ and logs; never resume states. With the logs, `session.json` (each
+  run's status, the queues' exit codes) goes into `/kaggle/working/f1_runs.tar.zst`, which
+  is uploaded to `gs://<bucket>/f1/<tag>/`. Each paused run's whole directory goes to
+  `f1/paused/<run>.tar.zst` (with a record of its file sizes), and the bucket's paused copy
+  of any run that has now finished is deleted. Every upload is checked (the bucket's copy
+  must have the local file's size and MD5) and tried 3 times. It never overwrites: a second
+  save in the same tag is `f1_runs-<HHMMSS>.tar.zst`, and `f1_bucket.py fetch` takes all of
+  them. It refuses only while queues still run (then `ks.stop()` or `ks.wrap_up()`).
 - `restore(run)` uses the copy in `/kaggle/working` when persistence kept it and its file
   sizes match the bucket's record, otherwise downloads the bucket's copy.
-- `end_session()` runs only after `finish()` completed with the bucket and no queue is
-  running; it checks every upload is still in the bucket with its size, then stops the
-  Jupyter server (the kernel's parent). That ends the Kaggle session: the page shows "An
-  unknown error occurred…" and "Session Fatal"; close the dialog and reload the page. Check
-  *View Active Events* the first time that the session is gone. If a check fails it raises
-  and the session keeps running (stop it by hand). Tested 2026-12-04 on a CPU session:
+- `wrap_up()` is the last cell: it stops the queues (SIGTERM to each queue's whole
+  process group, SIGKILL a minute later; train_rerank.py records a killed run in
+  failed.json), saves, uploads, and ends the session. It runs once, even if the watchdog
+  calls it at the same moment.
+- **The watchdog** (a thread started by `setup()`) calls `wrap_up()` 3 minutes after every
+  queue has exited, 30 minutes after `setup()` if no queue was started (a cell that failed
+  early), or at a hard deadline even with queues running. `run()` sets that deadline from
+  the queues: per run its `--max-minutes` (600 without one) + 20 minutes, the slowest
+  queue + 30 minutes, at most 11 h 15 min after `setup()`. A detached **deadman** process
+  stops the Jupyter server 20 minutes after the deadline, in case the kernel itself hangs.
+  `ks.keep_alive()` switches both off for an author who wants to stay in the session (then
+  `ks.wrap_up()` by hand).
+- `end_session()` (inside `wrap_up()`) never refuses: it saves first if nothing was saved,
+  logs what is in the bucket and, loudly (`NOT IN THE BUCKET … the only copy`), what is
+  not, then stops the Jupyter server (the kernel's parent) anyway. That ends the Kaggle
+  session: the page shows "An unknown error occurred…" and "Session Fatal"; close the
+  dialog and reload the page. Check *View Active Events* the first time that the session
+  is gone. Until 2026-12-20 it refused unless everything was uploaded, which left session
+  H running idle after both runs failed. Tested 2026-12-04 on a CPU session:
   the classic-Notebook JavaScript `IPython.notebook.session.delete()` fails in Kaggle's
   JupyterLab (`IPython is not defined`), and SIGTERM to PID 1 (a `/bin/sh` that starts the
   server) is ignored; stopping the server works because it is that shell's last command.
@@ -116,11 +129,13 @@ What each does:
   printed its `matches; ending the session` line, the page showed the error dialog, and
   after a reload *View Active Events* no longer listed the session.
 
-**Testing a change to the helpers** on the Mac: `KS_INPUT`, `KS_WORK`, `KS_TMP` point
-them at a fake tree with `data/private/f1/f1_data_smoke` (plus `teacher/`, train_f1.py and
-kaggle_session.py) and `--run smoke --smoke` queues; `scripts/f1_bucket.py test` runs
-`finish`, `restore`, `end_session(dry_run=True)` and the nothing-new guard against the
-real bucket.
+**Testing a change to the helpers** on the Mac: `tests/test_kaggle_session.py` runs the
+end of a session against an in-memory bucket with a `sleep` process as the server
+(`KS_WORK`, `KS_TMP`, `KS_SERVER_PID`): failed queues saved and the session ended by the
+watchdog, the hard deadline killing a queue's children, a bucket outage, two wrap-ups at
+once, leftovers not saved again, the deadman. `scripts/f1_bucket.py test` runs `finish`
+(a failed run included), `restore`, `end_session(dry_run=True)` and a second save that must
+not overwrite against the real bucket.
 
 ## 4. Persistence (Files only)
 
@@ -152,10 +167,10 @@ icon_matrix.npz) and the logs, but not the 1.98 GB `f1_runs.tar.zst`, not the we
 `runs/*/best/`, and not the paused run's `last/state.pt`. So persistence cannot carry a
 resume or a run's results: the bucket does both. The accelerator makes no difference: a
 start on CPU or GPU gets what the notebook's *last* session left. Rerunning `setup` +
-`finish()` on such a restored directory finds nothing new (every run with a done.json
-counts as an earlier session's); `finish()` now uploads nothing then (that rerun had
-uploaded a 91 MB archive of logs over `f1/6c-D1/`, harmless only because D1 was already
-fetched). A session ended by `end_session()` ends as "Fatal", which may skip persistence
+`finish()` on such a restored directory finds nothing new: `setup()` records what is there,
+and only what changes afterwards is saved. A save never overwrites an earlier archive (that
+rerun had uploaded a 91 MB archive of logs over `f1/6c-D1/`, harmless only because D1 was
+already fetched). A session ended by `end_session()` ends as "Fatal", which may skip persistence
 altogether; nothing depends on it.
 
 ## 5. The bucket
@@ -237,7 +252,8 @@ nice -n 15 .venv/bin/python scripts/silver_paired.py <new>:<reference> ... --ext
 ```
 
 `import` copies each run's `best/` to `.cache/models/F1-<tag>` (gitignored), its
-`done.json` and `train_log.jsonl` to `results/f1/` (commit them) and the teacher scores to
+`done.json` (for a failed run its failed.json, with `"status": "failed"` and the reason) and
+`train_log.jsonl` to `results/f1/` (commit them) and the teacher scores to
 `data/private/f1/teacher/`. Scoring an e5-small run takes minutes, an e5-large run ~15 min
 under `nice`. The exact commands for each session are in kaggle-next-session.md.
 

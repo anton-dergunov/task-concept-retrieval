@@ -162,3 +162,146 @@ def test_set_data_reads_each_rows_own_icon_matrix():
     assert torch.allclose(s[1, 0, 2], torch.tensor(1.0), atol=1e-5)
     one = tr.SetData(_Lists(), {"rows": [5], "qt": q[:1].numpy(), "qp": q[:1].numpy(), "icons": I0.numpy()}, "cpu")
     assert torch.equal(one.batch([{"_i": 5}])[6], cands[:1])
+
+
+# --- session H2: every exit leaves a record; fp16 failures ---------------------------------
+
+def _loop_args(**kw):
+    a = dict(max_steps=0, epochs=1, evals_per_epoch=2, patience=10, max_minutes=0, bce_weight=0.0,
+             smoke=False, kind="ce")
+    a.update(kw)
+    return Namespace(**a)
+
+
+def _toy_loop(tmp_path, nan_from=None, term_at=None, steps=400, scorer=None):
+    """_loop over a one-parameter model: losses turn nan from step `nan_from`; SIGTERM
+    reaches the process at step `term_at`."""
+    import json
+    import os
+    import signal
+    p = torch.nn.Parameter(torch.tensor(1.0))
+    opt = torch.optim.AdamW([p], lr=1e-2)
+    calls = {"n": 0}
+    evals = iter([0.30, 0.40, 0.35, 0.20, 0.20])
+
+    def step_fn(epoch, b):
+        calls["n"] += 1
+        if term_at is not None and calls["n"] == term_at:
+            os.kill(os.getpid(), signal.SIGTERM)
+        ln = (p - 2) ** 2
+        if nan_from is not None and calls["n"] >= nan_from:
+            ln = ln * float("nan")
+        return ln, ln * 0, torch.tensor([3.0, -5.0])
+
+    def eval_fn():
+        v = next(evals, 0.1)
+        return {"all": {"ndcg5": v, "hit1": v}}
+
+    def save_fn(path, st, m):
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "m.json").write_text(json.dumps(m))
+
+    return lambda: tr._loop("RR@toy", _loop_args(), tmp_path, 10, steps, step_fn, eval_fn, save_fn,
+                            [p], opt, "cpu", scorer=scorer)
+
+
+def test_a_diverged_run_writes_failed_json_and_keeps_best(tmp_path):
+    import json
+    # evaluations at steps 200 (0.40, saved) and ... nan from call 300: 201 finite steps in
+    # the last 200 window until 51 nan accumulate
+    with pytest.raises(tr.Diverged):
+        tr._guarded("RR@toy", tmp_path, _toy_loop(tmp_path, nan_from=300))
+    f = json.loads((tmp_path / "failed.json").read_text())
+    assert f["status"] == "failed" and f["reason"].startswith("Diverged")
+    assert f["nan_steps"] == 51 and f["has_best_checkpoint"]
+    assert f["best"]["all"]["ndcg5"] == 0.40 and (tmp_path / "best" / "m.json").exists()
+    assert not (tmp_path / "done.json").exists()
+
+
+def test_scattered_non_finite_losses_do_not_stop_a_run(tmp_path):
+    """Session H's rule counted 50 in all; now it is more than 50 in the last 200 steps."""
+    p = torch.nn.Parameter(torch.tensor(1.0))
+    opt = torch.optim.AdamW([p], lr=1e-2)
+    n = {"i": 0}
+
+    def step_fn(epoch, b):
+        n["i"] += 1
+        ln = (p - 2) ** 2
+        return (ln * float("nan") if n["i"] % 5 == 0 else ln), ln * 0
+
+    tr._loop("RR@toy", _loop_args(), tmp_path, 10, 600, step_fn,
+             lambda: {"all": {"ndcg5": 0.1, "hit1": 0.1}},
+             lambda path, st, m: path.mkdir(parents=True, exist_ok=True), [p], opt, "cpu")
+    import json
+    d = json.loads((tmp_path / "done.json").read_text())
+    assert d["nan_steps"] > 100 and d["steps"] == 600
+
+
+def test_sigterm_writes_failed_json(tmp_path):
+    import json
+    import signal
+    old = signal.signal(signal.SIGTERM, tr._on_sigterm)
+    try:
+        with pytest.raises(tr.Terminated):
+            tr._guarded("RR@toy", tmp_path, _toy_loop(tmp_path, term_at=250))
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    f = json.loads((tmp_path / "failed.json").read_text())
+    assert f["reason"].startswith("Terminated") and f["best"]["all"]["ndcg5"] == 0.40
+
+
+def test_zero_bce_weight_ignores_a_non_finite_bce(tmp_path):
+    p = torch.nn.Parameter(torch.tensor(1.0))
+    opt = torch.optim.AdamW([p], lr=1e-2)
+    tr._loop("RR@toy", _loop_args(bce_weight=0.0), tmp_path, 10, 50,
+             lambda e, b: ((p - 2) ** 2, torch.tensor(float("nan"))),
+             lambda: {"all": {"ndcg5": 0.1, "hit1": 0.1}},
+             lambda path, st, m: path.mkdir(parents=True, exist_ok=True), [p], opt, "cpu")
+    import json
+    assert json.loads((tmp_path / "done.json").read_text())["nan_steps"] == 0
+
+
+def _bare_scorer(fail):
+    """A PairScorer without a model: its fp16 path returns inf while `fail` says so."""
+    sc = tr.PairScorer.__new__(tr.PairScorer)
+    sc.amp, sc.retries = True, 0
+    import collections
+    sc.recent = collections.deque(maxlen=200)
+    sc.calls = []
+
+    def _score(texts, icons, amp):
+        sc.calls.append(amp)
+        v = torch.ones(len(texts))
+        return v * float("inf") if amp and fail["now"] else v
+    sc._score = _score
+    return sc
+
+
+def test_a_batch_that_overflows_fp16_is_scored_again_in_fp32():
+    fail = {"now": True}
+    sc = _bare_scorer(fail)
+    s = sc(["a", "b"], [0, 1])
+    assert torch.isfinite(s).all() and sc.calls == [True, False] and sc.retries == 1
+    fail["now"] = False
+    sc(["a"], [0])
+    assert sc.retries == 1 and list(sc.recent) == [1, 0]
+    with torch.no_grad():               # evaluation retries too, but is not counted
+        fail["now"] = True
+        sc(["a"], [0])
+    assert sc.retries == 1
+
+
+def test_the_loop_switches_to_fp32_when_fp16_keeps_failing(tmp_path):
+    fail = {"now": True}
+    sc = _bare_scorer(fail)
+    p = torch.nn.Parameter(torch.tensor(1.0))
+    opt = torch.optim.AdamW([p], lr=1e-2)
+
+    def step_fn(epoch, b):
+        s = sc(["a"], [0])
+        return (p - 2) ** 2 + 0 * s.sum(), torch.tensor(0.0), s
+
+    tr._loop("RR@toy", _loop_args(), tmp_path, 10, 40, step_fn,
+             lambda: {"all": {"ndcg5": 0.1, "hit1": 0.1}},
+             lambda path, st, m: path.mkdir(parents=True, exist_ok=True), [p], opt, "cpu", scorer=sc)
+    assert sc.amp is False and sc.retries == 21

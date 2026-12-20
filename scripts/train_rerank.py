@@ -47,12 +47,22 @@ at zero), and "first" is the first stage's own order.
 
 Every run writes <out>/<run with @ as ->/: train_log.jsonl, best/ (checkpoint + rr_meta.json),
 done.json (same shape as train_f1.py's, so kaggle_session.py and f1_data.py import take it).
+A run that ends any other way (diverged, crashed, killed with SIGTERM) writes failed.json
+instead: the reason, the step, its best evaluation so far; best/ stays as the last improving
+evaluation left it. done.json alone marks success, so a rerun retries a failed run.
+
+fp16 (session H): a training batch whose fp16 scores are not finite is scored again in fp32;
+after more than 20 such batches among the last 200, or once the AMP scaler's scale falls
+below 1, the run goes on in fp32. A run stops as diverged only after more than 50 non-finite
+losses among its last 200 steps. train_log.jsonl records the scores' mean and max |s|, the
+scaler's scale, skipped optimizer steps and fp32 retries.
 set / pw runs first encode the rows with the first stage (<out>/vectors/<first>.npz, reused).
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import hashlib
 import json
@@ -60,6 +70,7 @@ import math
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -99,16 +110,20 @@ PRESETS = {
     "RR@mini-soft": {**_MINI, "unknown": "soft"},                         # target ablation
     "RR@bge": {"kind": "ce", "model": "BAAI/bge-reranker-v2-m3", "lr": 1e-5, "epochs": 1,
                "lists": 4, "judge_per_epoch": 4000, "checkpointing": True, "val_n": 600},
-    "RR@qwen": {"kind": "qwen", "model": "Qwen/Qwen3-Reranker-0.6B", "lr": 2e-4, "epochs": 1,
-                "lists": 4, "judge_per_epoch": 0, "checkpointing": True, "lora": 16, "val_n": 600},
+    # session H2: Qwen without the BCE term (the only one that sees the scores' absolute
+    # level, which session H's fp16 runs blew up, and which nothing downstream uses: the
+    # blend reads per-list z-scores) and at half session H's learning rate
+    "RR@qwen": {"kind": "qwen", "model": "Qwen/Qwen3-Reranker-0.6B", "lr": 1e-4, "epochs": 1,
+                "lists": 4, "judge_per_epoch": 0, "checkpointing": True, "lora": 16, "val_n": 600,
+                "bce_weight": 0.0},
     # session G (reranker-plan.md "Session G"): alone every cross-encoder lost to the first
     # stage, blended with it every one won. -res learns the correction to the first stage
     # directly (score = CE + β · the first stage's z-score); -soft on bge with a second epoch.
     "RR@mini-res": {**_MINI, "residual": True},
     # session H: Qwen with the dtype fix, with masked and with soft unknowns
-    "RR@qwen-soft": {"kind": "qwen", "model": "Qwen/Qwen3-Reranker-0.6B", "lr": 2e-4, "epochs": 1,
+    "RR@qwen-soft": {"kind": "qwen", "model": "Qwen/Qwen3-Reranker-0.6B", "lr": 1e-4, "epochs": 1,
                      "lists": 4, "judge_per_epoch": 0, "checkpointing": True, "lora": 16, "val_n": 600,
-                     "unknown": "soft"},
+                     "unknown": "soft", "bce_weight": 0.0},
     "RR@bge-soft": {"kind": "ce", "model": "BAAI/bge-reranker-v2-m3", "lr": 1e-5, "epochs": 2,
                     "lists": 4, "judge_per_epoch": 4000, "checkpointing": True, "val_n": 600,
                     "unknown": "soft"},
@@ -133,6 +148,53 @@ DEFAULTS = {"kind": "ce", "model": None, "first": _LARGE_FIRST, "lr": 3e-5, "epo
 
 def log(msg: str) -> None:
     print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+class Diverged(RuntimeError):
+    """Too many non-finite losses among the last steps."""
+
+
+class Terminated(Exception):
+    """SIGTERM (kaggle_session.stop() at the end of a session): the run records itself as
+    failed and the queue ends."""
+
+
+def _on_sigterm(signum, frame):
+    raise Terminated("SIGTERM")
+
+
+RUN: dict = {}                       # the running run's loop state, for failed.json
+
+
+def _guarded(name: str, out: Path, fn) -> None:
+    """Run fn(); if it raises anything, write out/failed.json (reason, step, best evaluation
+    so far) before passing the exception on."""
+    RUN.clear()
+    RUN.update(t0=time.time())
+    try:
+        return fn()
+    except BaseException as e:
+        try:
+            _write_failed(name, out, e)
+        except Exception as w:                       # the record must not hide the reason
+            log(f"{name}: could not write failed.json ({w})")
+        raise
+
+
+def _write_failed(name: str, out: Path, e: BaseException) -> None:
+    st = RUN.get("st") or {}
+    hist = st.get("history") or []
+    best = max(hist[1:], key=lambda h: h["all"]["ndcg5"]) if len(hist) > 1 else None
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "failed.json").write_text(json.dumps({
+        "run": name, "status": "failed", "reason": f"{type(e).__name__}: {e}",
+        "steps": st.get("step"), "base": RUN.get("base"), "best": best,
+        "has_best_checkpoint": (out / "best").is_dir(), "nan_steps": st.get("nan"),
+        "skipped_steps": st.get("skipped"), "fp32_retries": st.get("retries"),
+        "minutes": round((time.time() - RUN.get("t0", time.time())) / 60, 1),
+        "time": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=1))
+    log(f"{name}: failed ({type(e).__name__}: {e}); wrote {out / 'failed.json'}"
+        + (f", best/ kept (val nDCG@5 {best['all']['ndcg5']:.4f} at step {best['step']})" if best else ""))
 
 
 def open_data(path: Path) -> Path:
@@ -342,6 +404,8 @@ class PairScorer:
         self.kind, self.device, self.a = a.kind, device, a
         self.amp = device == "cuda"
         self.amp_ctx = lambda: torch.autocast("cuda", dtype=torch.float16)   # a test swaps in CPU bf16
+        self.retries = 0                                  # training batches scored again in fp32
+        self.recent = collections.deque(maxlen=200)       # 1 per training batch that needed it
         src = a.init or a.model
         if self.kind == "qwen":
             from transformers import AutoModelForCausalLM
@@ -382,8 +446,21 @@ class PairScorer:
         return [p for p in self.model.parameters() if p.requires_grad]
 
     def __call__(self, texts: list, icons: list) -> torch.Tensor:
+        """Scores in fp32. Under AMP, a batch whose fp16 scores are not finite is scored
+        again without autocast (Qwen3 was trained in bf16 and can overflow fp16)."""
+        s = self._score(texts, icons, self.amp)
+        if self.amp and not bool(torch.isfinite(s).all()):
+            if torch.is_grad_enabled():
+                self.retries += 1
+                self.recent.append(1)
+            s = self._score(texts, icons, False)
+        elif self.amp and torch.is_grad_enabled():
+            self.recent.append(0)
+        return s
+
+    def _score(self, texts: list, icons: list, amp: bool) -> torch.Tensor:
         a = self.a
-        ctx = self.amp_ctx() if self.amp else contextlib.nullcontext()
+        ctx = self.amp_ctx() if amp else contextlib.nullcontext()
         if self.kind == "qwen":
             inp = [f"{self.prefix}<Instruct>: {QWEN_INSTRUCTION}\n<Query>: {t}\n<Document>: {self.docs[i]}{QWEN_SUFFIX}"
                    for t, i in zip(texts, icons)]
@@ -670,16 +747,25 @@ def train(name: str, a, root: Path) -> None:
     lists = Lists(root, a)
     log(f"{name}: kind {a.kind}, device {dev}; {len(lists.vlm_rows)} VLM rows, {len(lists.judge_rows)} "
         f"judge rows ({a.judge_per_epoch} per epoch), {len(lists.val_rows)} val; unknown {a.unknown}")
+    if out.exists() and any(out.iterdir()):
+        # an earlier attempt that did not finish (train_rerank.py has no resume), e.g. brought
+        # back by Kaggle's persistence: kept aside, so its log is not mixed with this one's
+        old = out.with_name(f"{out.name}.old-{time.strftime('%Y%m%d-%H%M%S')}")
+        out.rename(old)
+        log(f"{name}: an unfinished earlier attempt moved to {old.name}")
     out.mkdir(parents=True, exist_ok=True)
     if a.kind in ("set", "pw"):
-        return train_set(name, a, lists, out, dev)
-    return train_pairs(name, a, lists, out, dev)
+        return _guarded(name, out, lambda: train_set(name, a, lists, out, dev))
+    return _guarded(name, out, lambda: train_pairs(name, a, lists, out, dev))
 
 
 def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, eval_fn, save_fn,
-          params: list, opt, dev: str) -> None:
+          params: list, opt, dev: str, scorer=None) -> None:
     """The shared loop: warmup + linear decay, AMP scaler, evaluations, best checkpoint,
-    patience, --max-minutes, done.json."""
+    patience, --max-minutes, done.json. step_fn returns (listnet, bce) or (listnet, bce,
+    scores); with scores, their size is logged. `scorer` (a PairScorer) is switched to fp32
+    when fp16 keeps failing. Raises Diverged after more than 50 non-finite losses among the
+    last 200 steps."""
     total = a.max_steps or steps_per_epoch * a.epochs
     warm = max(1, int(0.05 * total))
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -692,47 +778,77 @@ def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, e
         logf.write(json.dumps(rec) + "\n")
         logf.flush()
 
-    st = {"step": 0, "best": -1.0, "bad": 0, "history": [], "nan": 0}
+    st = {"step": 0, "best": -1.0, "bad": 0, "history": [], "nan": 0, "skipped": 0, "retries": 0}
+    RUN["st"] = st
+    recent_nan = collections.deque(maxlen=200)
     t0 = time.time()
     base = eval_fn()
+    RUN["base"] = base
     write({"eval": "base", "step": 0, **base})
     log(f"{name} eval base: nDCG@5 {base['all']['ndcg5']:.4f} hit@1 {base['all']['hit1']:.4f} "
         f"(teacher order {base.get('first', {}).get('ndcg5')}) in {time.time() - t0:.0f} s")
     st["history"].append({"step": 0, **base})
     t_start, stop = time.time(), False
-    acc = {"listnet": 0.0, "bce": 0.0, "n": 0}
+    def fresh():
+        return {"listnet": 0.0, "bce": 0.0, "n": 0, "sabs": 0.0, "smax": 0.0, "ns": 0}
+    acc = fresh()
     t_log = time.time()
     while st["step"] < total and not stop:
         epoch = st["step"] // steps_per_epoch
         for b in range(steps_per_epoch):
-            ln, bce = step_fn(epoch, b)
-            loss = ln + a.bce_weight * bce
-            if not torch.isfinite(loss):
+            res = step_fn(epoch, b)
+            ln, bce = res[0], res[1]
+            # a zero weight must not let a non-finite BCE through (0 × nan = nan)
+            loss = ln + a.bce_weight * bce if a.bce_weight else ln
+            ok = bool(torch.isfinite(loss))
+            recent_nan.append(0 if ok else 1)
+            if scorer is not None:
+                st["retries"] = scorer.retries
+            if not ok:
                 st["nan"] += 1
                 opt.zero_grad(set_to_none=True)
-                if st["nan"] > 50:
-                    raise SystemExit(f"{name}: {st['nan']} non-finite losses; stopping")
+                if sum(recent_nan) > 50:
+                    raise Diverged(f"{sum(recent_nan)} non-finite losses in the last {len(recent_nan)} "
+                                   f"steps ({st['nan']} in all) at step {st['step']}")
                 continue
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(params, 1.0)
+            before = scaler.get_scale() if scaler.is_enabled() else None
             scaler.step(opt)
             scaler.update()
-            sched.step()
+            scale = scaler.get_scale() if scaler.is_enabled() else None
+            if scale is not None and scale < before:   # inf/nan gradients: the step was skipped
+                st["skipped"] += 1
+            else:
+                sched.step()
+            if scorer is not None and scorer.amp and (sum(scorer.recent) > 20 or (scale is not None and scale < 1.0)):
+                scorer.amp = False
+                log(f"{name}: fp16 keeps failing ({sum(scorer.recent)} fp32 retries in the last "
+                    f"{len(scorer.recent)} steps, scaler scale {scale}); training in fp32 from now on")
             st["step"] += 1
             acc["listnet"] += ln.item(); acc["bce"] += bce.item(); acc["n"] += 1
+            if len(res) > 2 and res[2] is not None and res[2].numel():
+                s_abs = res[2].detach().float().abs()
+                acc["sabs"] += s_abs.mean().item(); acc["smax"] = max(acc["smax"], s_abs.max().item()); acc["ns"] += 1
             if st["step"] % 20 == 0 or a.smoke:
                 dt = (time.time() - t_log) / acc["n"]
                 mem = round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev == "cuda" else None
+                diag = {"nan": st["nan"], "skipped": st["skipped"], "fp32_retries": st["retries"],
+                        "scale": scale, "amp": scorer.amp if scorer is not None else None}
+                if acc["ns"]:
+                    diag.update(s_abs_mean=round(acc["sabs"] / acc["ns"], 3), s_abs_max=round(acc["smax"], 3))
                 write({"step": st["step"], "listnet": round(acc["listnet"] / acc["n"], 4),
                        "bce": round(acc["bce"] / acc["n"], 4), "lr": sched.get_last_lr()[0],
-                       "sec_per_step": round(dt, 3), "max_mem_gb": mem, "nan": st["nan"]})
+                       "sec_per_step": round(dt, 3), "max_mem_gb": mem, **diag})
                 if st["step"] % 100 == 0 or a.smoke:
+                    sz = (f", |s| {diag['s_abs_mean']:.2f} max {diag['s_abs_max']:.1f}" if acc["ns"] else "")
                     log(f"{name} step {st['step']}/{total} listnet {acc['listnet'] / acc['n']:.3f} "
-                        f"bce {acc['bce'] / acc['n']:.3f} ({dt:.2f} s/step, ≤ {(total - st['step']) * dt / 60:.0f} "
-                        f"min left)")
-                acc = {"listnet": 0.0, "bce": 0.0, "n": 0}
+                        f"bce {acc['bce'] / acc['n']:.3f}{sz}; nan {st['nan']}, skipped {st['skipped']}, "
+                        f"fp32 {st['retries']}, scale {scale} ({dt:.2f} s/step, "
+                        f"≤ {(total - st['step']) * dt / 60:.0f} min left)")
+                acc = fresh()
                 t_log = time.time()
             if a.max_minutes and (time.time() - t_start) / 60 > a.max_minutes:
                 log(f"{name}: --max-minutes reached")
@@ -758,7 +874,8 @@ def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, e
     args = {k: v for k, v in vars(a).items() if isinstance(v, (str, int, float, bool, type(None), list))}
     (out / "done.json").write_text(json.dumps({
         "run": name, "kind": a.kind, "rows": n_rows, "steps": st["step"], "steps_per_epoch": steps_per_epoch,
-        "base": base, "best": best, "nan_steps": st["nan"],
+        "base": base, "best": best, "nan_steps": st["nan"], "skipped_steps": st["skipped"],
+        "fp32_retries": st["retries"],
         "train_minutes": round((time.time() - t_start) / 60, 1), "args": args}, indent=1))
     log(f"{name}: done; best nDCG@5 {st['best']:.4f} (base {base['all']['ndcg5']:.4f}) -> {out / 'best'}")
 
@@ -832,7 +949,7 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
             valid[li, :n] = True
         if beta is not None:
             s = s + beta * zs
-        return list_loss(s, g, valid, soft, a)
+        return (*list_loss(s, g, valid, soft, a), s_flat.detach())
 
     def eval_fn():
         sc = scorer.score_lists(val_lists, chunk=a.eval_chunk)
@@ -859,7 +976,8 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
         tmp.rename(path)
 
-    _loop(name, a, out, len(rows0), steps_per_epoch, step_fn, eval_fn, save_fn, params, opt, dev)
+    _loop(name, a, out, len(rows0), steps_per_epoch, step_fn, eval_fn, save_fn, params, opt, dev,
+          scorer=scorer)
 
 
 def train_set(name: str, a, lists: Lists, out: Path, dev: str) -> None:
@@ -957,6 +1075,7 @@ def main() -> None:
         else:
             ap.add_argument(flag, type=type(v) if v is not None else str, default=None)
     a = ap.parse_args()
+    signal.signal(signal.SIGTERM, _on_sigterm)    # a killed run still writes failed.json
     root = open_data(Path(a.data))
     for name in a.run.split(","):
         t0 = time.time()
@@ -964,7 +1083,10 @@ def main() -> None:
             train(name, a, root)
         except SystemExit:
             raise
-        except Exception as e:          # one failed run must not stop the queue
+        except Terminated:              # the session is ending: the rest of the queue too
+            log(f"{name}: terminated after {(time.time() - t0) / 60:.0f} min; ending the queue")
+            sys.exit(143)
+        except Exception as e:          # one failed run (diverged, crashed) must not stop the queue
             import traceback
             traceback.print_exc()
             log(f"{name}: FAILED ({type(e).__name__}: {e}) after {(time.time() - t0) / 60:.0f} min")

@@ -272,7 +272,12 @@ def import_runs(src: Path) -> None:
         base = tmp
     else:
         base = src
-    found = [p.parent for p in base.rglob("done.json")]
+    # a finished run has done.json; a failed one (diverged, crashed, stopped at the end of a
+    # session) has failed.json and keeps the best/ of its last improving evaluation
+    found = sorted({p.parent for pat in ("done.json", "failed.json") for p in base.rglob(pat)})
+    sess = sorted(base.rglob("session.json"))
+    for p in sess:
+        print(f"session {p.parent.name}: {json.loads(p.read_text()).get('runs')}")
     i1 = [p for p in base.rglob("*.npz") if p.parent.name == "i1"]
     if i1:
         from tcr.methods.image import I1_DIR
@@ -297,21 +302,25 @@ def import_runs(src: Path) -> None:
     res = ROOT / "results" / "f1"
     res.mkdir(parents=True, exist_ok=True)
     for run in sorted(found):
+        failed = not (run / "done.json").exists()
         if not (run / "best").is_dir():
-            print(f"skip {run.name}: no best/")
+            print(f"skip {run.name}: no best/" + (" (FAILED run)" if failed else ""))
             continue
         dst = finetune.MODELS_DIR / run.name          # F1, F1-all, F1-0, F1-1k, F1-3k
         if dst.exists():
             shutil.rmtree(dst)
         shutil.copytree(run / "best", dst)
-        done = json.loads((run / "done.json").read_text())
+        done = json.loads((run / ("failed.json" if failed else "done.json")).read_text())
+        done.setdefault("status", "failed" if failed else "done")
         done.get("args", {}).pop("out", None)        # a Drive path, not a result
         done.get("args", {}).pop("data", None)
         (res / f"{run.name}.done.json").write_text(json.dumps(done, indent=1))
-        shutil.copy(run / "train_log.jsonl", res / f"{run.name}.train_log.jsonl")
-        b, base = done.get("best") or {}, done.get("base") or {}
+        if (run / "train_log.jsonl").exists():
+            shutil.copy(run / "train_log.jsonl", res / f"{run.name}.train_log.jsonl")
+        b, b0 = done.get("best") or {}, done.get("base") or {}
         print(f"{run.name} -> {dst}: val nDCG@5 {b.get('all', {}).get('ndcg5')} "
-              f"(base {base.get('all', {}).get('ndcg5')}), step {b.get('step')} of {done.get('steps')}")
+              f"(base {b0.get('all', {}).get('ndcg5')}), step {b.get('step')} of {done.get('steps')}"
+              + (f"  FAILED: {done.get('reason')}" if failed else ""))
     if packed:
         shutil.rmtree(tmp, ignore_errors=True)
 

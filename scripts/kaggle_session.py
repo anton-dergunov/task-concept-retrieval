@@ -9,8 +9,21 @@ Shipped in the data tarball beside train_f1.py (scripts/f1_data.py `pack`). A se
     ks.restore("F1-all-large-para-all3k-vkd2")   # only for a resume
     ks.get_model("F1-all-large-para-all3k-vkd2")  # a first stage for train_rerank.py (round 7)
     ks.run({0: ["--run A --max-minutes 660 --state-at pause"], 1: ["--run B,C"]})
-    ks.finish()                            # package, upload to the bucket, print the Mac command
-    ks.end_session()                       # optional: check the uploads, then end the session
+    ks.wrap_up()                           # stop -> save -> upload -> end the session
+
+The session ends itself (author, 2026-12-20, after session H idled with nothing saved): an
+idle session costs more than a lost run. setup() starts a watchdog thread that calls
+wrap_up() 3 minutes after every queue has exited, 30 minutes after setup() if no queue was
+started, or at a hard deadline (each queue's --max-minutes plus margins, at most 11 h 15 min
+after setup()) even if queues still run. A detached "deadman" process kills the Jupyter
+server 20 minutes after that deadline in case the kernel itself hangs. ks.keep_alive()
+switches both off, for an author who wants to stay in the session.
+
+wrap_up() never refuses: it stops the queues (their whole process groups), packages every
+run directory that changed in this session whatever its state (best/, logs, done.json or
+failed.json; session.json lists each run's status), uploads with retries, reports loudly
+what is not in the bucket, and stops the Jupyter server anyway. finish() is the same
+without the stop and the end; end_session() saves first if nothing was saved.
 
 The bucket (docs/f1-kaggle-run.md "The bucket") is gs://<project>-tcr-batch, the project
 taken from a service-account key stored as the Kaggle secret GCS_KEY. Its objects:
@@ -25,12 +38,14 @@ downloaded from the notebook before the session ends, and a paused run survives 
 /kaggle/working (Kaggle's "Files only" persistence), which in practice does not bring back
 large files (docs/f1-kaggle-run.md "Persistence"): with the bucket, nothing depends on it.
 
-end_session() stops the Jupyter server (the kernel's parent), which ends the Kaggle session
-and its GPU hours; the browser then shows an error dialog and "Session Fatal" (reload the
-page). It runs only after finish() has uploaded and verified everything.
+Stopping the Jupyter server (the kernel's parent) ends the Kaggle session and its GPU
+hours; the browser then shows an error dialog and "Session Fatal" (reload the page).
+Archives never overwrite each other: the first is f1/<tag>/f1_runs.tar.zst, later ones in
+the same tag f1_runs-<HHMMSS>.tar.zst (f1_bucket.py fetch takes them all).
 
-KS_INPUT, KS_WORK, KS_TMP override the Kaggle paths (tests on the Mac). Stdlib only, plus
-google-cloud-storage for the bucket (preinstalled on Kaggle).
+KS_INPUT, KS_WORK, KS_TMP override the Kaggle paths and KS_SERVER_PID the process to stop
+(tests on the Mac). Stdlib only, plus google-cloud-storage for the bucket (preinstalled on
+Kaggle).
 """
 
 from __future__ import annotations
@@ -43,7 +58,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -60,11 +77,28 @@ SECRET = "GCS_KEY"
 ARCHIVE = "f1_runs.tar.zst"
 
 S = {"tag": None, "old": set(), "bucket": None, "jobs": [], "restored": set(),
-     "uploaded": {}, "finished": False}
+     "uploaded": {}, "failed_uploads": {}, "finished": False, "saved": False, "wrapped": False,
+     "t0": None, "before": {}, "started": None, "deadline": None, "keep_alive": False,
+     "watchdog": None, "deadman": None, "archives": []}
+
+GRACE_MIN = 3            # wrap up this long after every queue has exited
+IDLE_MIN = 30            # ... or this long after setup() if no queue was started
+CAP_MIN = 11 * 60 + 15   # the hard deadline at the latest, after setup() (Kaggle stops at 12 h)
+DEADMAN_MIN = 20         # the deadman kills the server this long after the hard deadline
+POLL = 10                # the watchdog's check interval, seconds (tests shorten it)
+STOP_WAIT = 60           # seconds between SIGTERM and SIGKILL for a queue's process group
+TRIES = 3                # upload attempts
+_WRAP = threading.RLock()
 
 
 def log(msg: str) -> None:
-    print(f"{datetime.now():%H:%M:%S} {msg}", flush=True)
+    line = f"{datetime.now():%H:%M:%S} {msg}"
+    print(line, flush=True)
+    try:                                     # a record that goes into the archive too
+        with open(WORK / "session.log", "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
 
 def sh(cmd: str, **kw) -> subprocess.CompletedProcess:
@@ -79,8 +113,12 @@ def free_gb(path: Path = WORK) -> float:
 
 def setup(tag: str, vlm_sets: dict = None, min_free_gb: float = 15, bucket: bool = True) -> None:
     """Check the data and the machine, and connect the bucket. `tag` names this session's
-    folder in the bucket (f1/<tag>/). Stops at once on anything wrong, before any GPU work."""
+    folder in the bucket (f1/<tag>/). Stops at once on anything wrong, before any GPU work.
+    Starts the watchdog first, so even a failed setup ends the session (IDLE_MIN later)."""
     S["tag"] = tag
+    S["t0"] = time.time()
+    WORK.mkdir(parents=True, exist_ok=True)
+    _start_watchdog(S["t0"] + CAP_MIN * 60)
     copies = [p for p in INPUT.rglob("kaggle_session.py") if p.resolve() != Path(__file__).resolve()]
     if copies:
         log(f"WARNING: other data versions are attached too ({[str(c.parent) for c in copies]}); "
@@ -109,6 +147,7 @@ def setup(tag: str, vlm_sets: dict = None, min_free_gb: float = 15, bucket: bool
     RUNS.mkdir(parents=True, exist_ok=True)
     TMP.mkdir(parents=True, exist_ok=True)
     S["old"] = {p.parent.name for p in RUNS.glob("*/done.json")}
+    S["before"] = {d.name: _sizes(d) for d in RUNS.iterdir() if d.is_dir()}   # what is new is saved
     paused = _paused()
     if S["old"] or paused:
         log(f"/kaggle/working already holds (persistence): finished {sorted(S['old'])}, "
@@ -239,10 +278,11 @@ def restore(name: str) -> None:
 
 # --- training ------------------------------------------------------------------------
 
-def run(queues: dict, every: int = 600) -> list:
+def run(queues: dict, every: int = 600, deadline_minutes: float = None) -> list:
     """One queue per GPU: {gpu: [train_f1.py args, ...]}, run one after another (a failed
     entry does not stop the next). Logs in /kaggle/working/gpu<n>.log; their last lines are
-    printed here at 5 minutes and then every `every` seconds."""
+    printed here at 5 minutes and then every `every` seconds. Sets the watchdog's hard
+    deadline from the queues' --max-minutes (or `deadline_minutes` from now)."""
     if isinstance(next(iter(queues.values())), str):
         queues = {g: [q] for g, q in queues.items()}
     for entries in queues.values():          # a misspelt name would train a default run for hours
@@ -258,10 +298,28 @@ def run(queues: dict, every: int = 600) -> list:
         cmd = "; ".join(_command(e) for e in entries)
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)}
         logf = WORK / f"gpu{gpu}.log"
+        # its own process group, so stop() reaches the python under the shell too
         S["jobs"].append((gpu, subprocess.Popen(cmd, shell=True, env=env, stdout=open(logf, "w"),
-                                                stderr=subprocess.STDOUT)))
+                                                stderr=subprocess.STDOUT, start_new_session=True)))
         log(f"GPU {gpu}: {len(entries)} command(s) -> {logf.name}")
+    S["started"] = time.time()
+    if deadline_minutes is None:
+        deadline_minutes = max(_queue_minutes(e) for e in queues.values()) + 30
+    cap = (S["t0"] or time.time()) + CAP_MIN * 60
+    _start_watchdog(min(time.time() + deadline_minutes * 60, cap))
     return watch(every, first=300)
+
+
+def _queue_minutes(entries: list) -> float:
+    """A queue's longest plausible time: per run, its --max-minutes (600 without one) plus
+    20 minutes for loading and evaluations."""
+    total = 0.0
+    for e in entries:
+        args = e.split()
+        names = args[args.index("--run") + 1].split(",") if "--run" in args else [""]
+        cap = float(args[args.index("--max-minutes") + 1]) if "--max-minutes" in args else 600.0
+        total += len(names) * ((cap or 600.0) + 20)
+    return total
 
 
 def _script(entry: str) -> Path:
@@ -317,10 +375,10 @@ def watch(every: int = 600, first: int = None) -> list:
     run ks.watch() again to keep waiting, or ks.stop() to end the runs."""
     try:
         wait = first or every
-        while any(p.poll() is None for _, p in S["jobs"]):
+        while any(p.poll() is None for _, p in S["jobs"]) and not S["wrapped"]:
             t = time.time()
             while time.time() - t < wait and any(p.poll() is None for _, p in S["jobs"]):
-                time.sleep(10)
+                time.sleep(min(10, POLL))
             wait = every
             tail()
     except KeyboardInterrupt:
@@ -332,60 +390,197 @@ def watch(every: int = 600, first: int = None) -> list:
     return codes
 
 
-def stop() -> None:
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def stop(wait: float = None) -> None:
+    """End every queue: SIGTERM to its whole process group (the shell and the training
+    process under it; train_rerank.py then writes failed.json), SIGKILL after `wait` s."""
+    wait = STOP_WAIT if wait is None else wait
+    groups = [p.pid for _, p in S["jobs"] if _group_alive(p.pid)]
+    if not groups:
+        return
+    for g in groups:
+        try:
+            os.killpg(g, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    t = time.time()
+    while time.time() - t < wait and any(_group_alive(g) for g in groups):
+        for _, p in S["jobs"]:
+            p.poll()                              # reap the shells
+        time.sleep(0.5)
+    for g in groups:
+        if _group_alive(g):
+            try:
+                os.killpg(g, signal.SIGKILL)
+                log(f"process group {g} ignored SIGTERM for {wait:.0f} s: killed")
+            except ProcessLookupError:
+                pass
     for _, p in S["jobs"]:
-        if p.poll() is None:
-            p.terminate()
-    log("queues terminated (a run without a pause state loses its progress)")
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    log("queues stopped (a run without a pause state keeps only its best/ so far)")
 
 
 # --- the end -------------------------------------------------------------------------
 
+def _status(d: Path) -> str:
+    if (d / "done.json").exists():
+        return "done"
+    if (d / "failed.json").exists():
+        try:
+            why = json.loads((d / "failed.json").read_text()).get("reason", "?")
+        except (OSError, ValueError):
+            why = "?"
+        return f"failed: {why}" + ("" if (d / "best").is_dir() else " (no best/)")
+    if (d / "last" / "state.pt").exists():
+        return "paused"
+    return "no record" + (", best/ kept" if (d / "best").is_dir() else ", no checkpoint")
+
+
+def _changed() -> list:
+    """Run directories that are new or changed since setup() (persistence's leftovers that
+    nothing touched are not saved again)."""
+    if not RUNS.exists():
+        return []
+    return sorted(d.name for d in RUNS.iterdir()
+                  if d.is_dir() and _sizes(d) != S["before"].get(d.name))
+
+
+def _archive_name() -> str:
+    """f1/<tag>/f1_runs.tar.zst, or with a time suffix if that exists (never overwrite)."""
+    base = f"f1/{S['tag']}/{ARCHIVE}"
+    taken = base in S["archives"]
+    if not taken and S["bucket"] is not None:
+        try:
+            taken = S["bucket"].blob(base).exists()
+        except Exception as e:
+            log(f"could not check gs://.../{base} ({type(e).__name__}: {e}); using a new name")
+            taken = True
+    return base.replace(".tar.zst", f"-{datetime.now():%H%M%S}.tar.zst") if taken else base
+
+
+def _upload_retry(path: Path, name: str) -> bool:
+    for i in range(1, TRIES + 1):
+        try:
+            _upload(path, name)
+            S["failed_uploads"].pop(name, None)
+            return True
+        except Exception as e:
+            S["failed_uploads"][name] = f"{type(e).__name__}: {e}"
+            log(f"upload {i}/{TRIES} of {path.name} failed: {type(e).__name__}: {e}")
+            if i < TRIES:
+                time.sleep(1 if os.environ.get("KS_TEST") else 30 * i)
+    return False
+
+
+def save(force: bool = False) -> None:
+    """Package every run directory that changed in this session, whatever its state, with
+    the logs and session.json (each run's status) into /kaggle/working/<archive>; upload it
+    and every paused run's directory; drop the bucket's paused copies of runs now done.
+    Never returns early for want of finished runs; every step is in its own try/except."""
+    with _WRAP:
+        running = [g for g, p in S["jobs"] if p.poll() is None]
+        if running and not force:
+            log(f"queues still running on GPU {running}: nothing saved (ks.stop() first, or ks.wrap_up())")
+            return
+        changed = _changed()
+        status = {n: _status(RUNS / n) for n in changed if n not in ("teacher", "vectors")}
+        new = [n for n, st in status.items() if st == "done"]
+        paused = [n for n in _paused() if n in changed or n in S["restored"]]
+        log(f"this session's runs: {status or 'none'}")
+        try:
+            (WORK / "session.json").write_text(json.dumps({
+                "tag": S["tag"], "runs": status, "exit_codes": {g: p.poll() for g, p in S["jobs"]},
+                "setup": S["t0"], "queues_started": S["started"], "saved": time.time(),
+                "deadline": S["deadline"]}, indent=1))
+        except OSError as e:
+            log(f"could not write session.json ({e})")
+        logs = sorted(p.name for p in WORK.glob("*.log")) + ["session.json"]
+        items = [f"runs/{n}" for n in changed] + [i for i in logs if (WORK / i).exists()]
+        name = _archive_name()
+        arch = WORK / Path(name).name
+        try:
+            sh(f"tar -cf - --exclude='*/last/*' {' '.join(repr(i) for i in items)} "
+               f"| zstd -3 -T0 -q -f -o '{arch.name}'", cwd=WORK)
+            log(f"{arch} {arch.stat().st_size / 1e9:.2f} GB")
+        except Exception as e:
+            log(f"PACKAGING FAILED ({type(e).__name__}: {e}); the files stay in {WORK}")
+            arch = None
+        S["saved"] = True
+        b = S["bucket"]
+        if b is None:
+            log(f"NO BUCKET: {arch} and runs/ in /kaggle/working are the only copy")
+            return
+        if arch is not None:
+            S["archives"].append(name)
+            _upload_retry(arch, name)
+        for n in paused:
+            try:
+                tar = TMP / f"{n}.tar.zst"
+                sh(f"tar -cf - -C '{RUNS}' '{n}' | zstd -1 -T0 -q -f -o '{tar}'")
+                if _upload_retry(tar, f"f1/paused/{n}.tar.zst"):
+                    b.blob(f"f1/paused/{n}.json").upload_from_string(json.dumps(_sizes(RUNS / n)))
+                tar.unlink(missing_ok=True)
+            except Exception as e:
+                S["failed_uploads"][f"f1/paused/{n}"] = f"{type(e).__name__}: {e}"
+                log(f"paused run {n}: not saved to the bucket ({type(e).__name__}: {e})")
+        for n in new:
+            for ext in ("tar.zst", "json"):
+                try:
+                    blob = b.blob(f"f1/paused/{n}.{ext}")
+                    if blob.exists():
+                        blob.delete()
+                        log(f"deleted gs://{b.name}/f1/paused/{n}.{ext} (the run has finished)")
+                except Exception as e:
+                    log(f"could not delete f1/paused/{n}.{ext} ({e}); harmless")
+        S["finished"] = not S["failed_uploads"]
+        log(f"saved. On the Mac: .venv/bin/python scripts/f1_bucket.py fetch {S['tag']}")
+        if paused:
+            log(f"paused, resumable next session: {paused}")
+
+
 def finish() -> None:
-    """Package the runs finished in this session (best/, done.json, train_log) with the
-    teacher scores and logs into /kaggle/working/f1_runs.tar.zst; upload it and every paused
-    run's directory to the bucket; drop the bucket's copies of runs that have now finished."""
-    assert not any(p.poll() is None for _, p in S["jobs"]), "queues still running: wait or ks.stop()"
-    new = sorted(p.parent.name for p in RUNS.glob("*/done.json") if p.parent.name not in S["old"])
-    items = [f"runs/{n}" for n in new] + [i for i in ("runs/teacher", "runs/vectors", "gpu0.log", "gpu1.log")
-                                          if (WORK / i).exists()]
-    log(f"finished this session: {new}")
-    paused = _paused()
-    if not new and not paused:
-        # e.g. finish() rerun after persistence brought back an earlier session's runs:
-        # an archive of logs only would overwrite this tag's real one if not yet fetched
-        log("nothing new and nothing paused: not packaging or uploading anything")
-        return
-    arch = WORK / ARCHIVE
-    sh(f"tar -cf - --exclude='*/last/*' {' '.join(items)} | zstd -3 -T0 -q -f -o {ARCHIVE}", cwd=WORK)
-    log(f"{arch} {arch.stat().st_size / 1e9:.2f} GB")
-    b = S["bucket"]
-    if b is None:
-        log(f"no bucket: download {ARCHIVE} from the notebook's Output pane now"
-            + (f"; paused runs {paused} survive only in /kaggle/working (persistence)" if paused else ""))
-        return
-    _upload(arch, f"f1/{S['tag']}/{ARCHIVE}")
-    for name in paused:
-        d = RUNS / name
-        tar = TMP / f"{name}.tar.zst"
-        sh(f"tar -cf - -C '{RUNS}' '{name}' | zstd -1 -T0 -q -f -o '{tar}'")
-        _upload(tar, f"f1/paused/{name}.tar.zst")
-        b.blob(f"f1/paused/{name}.json").upload_from_string(json.dumps(_sizes(d)))
-        tar.unlink()
-    for name in new:
-        for ext in ("tar.zst", "json"):
-            blob = b.blob(f"f1/paused/{name}.{ext}")
-            if blob.exists():
-                blob.delete()
-                log(f"deleted gs://{b.name}/f1/paused/{name}.{ext} (the run has finished)")
-    S["finished"] = True
-    log(f"DONE. On the Mac: .venv/bin/python scripts/f1_bucket.py fetch {S['tag']}")
-    if paused:
-        log(f"paused, resumable next session: {paused}")
+    """Package and upload this session's runs (save()), without ending the session."""
+    save()
+
+
+def _report() -> bool:
+    """Log what is in the bucket and, loudly, what is not. True if everything is there."""
+    b, ok = S["bucket"], True
+    for name, size in S["uploaded"].items():
+        try:
+            blob = b.get_blob(name)
+            there = blob is not None and blob.size == size
+        except Exception as e:
+            there = False
+            log(f"could not check {name} ({type(e).__name__}: {e})")
+        log(f"{'in the bucket' if there else 'MISSING from the bucket'}: {name} ({size / 1e9:.2f} GB)")
+        ok &= there
+    if b is None or S["failed_uploads"] or not S["uploaded"]:
+        ok = False
+        bar = "!" * 72
+        print(f"{bar}\nNOT IN THE BUCKET: {S['failed_uploads'] or 'nothing was uploaded'}\n"
+              f"/kaggle/working is the only copy, and it is lost when the session ends.\n{bar}",
+              flush=True)
+        log("NOT IN THE BUCKET: see above")
+    return ok
 
 
 def _server_pid() -> int:
-    """The Jupyter server's PID: the kernel's parent on Kaggle, else any jupyter-server."""
+    """The Jupyter server's PID: KS_SERVER_PID (tests), the kernel's parent on Kaggle, else
+    any jupyter-server."""
+    if os.environ.get("KS_SERVER_PID"):
+        return int(os.environ["KS_SERVER_PID"])
+
     def cmd(pid) -> bytes:
         try:
             return Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -399,28 +594,154 @@ def _server_pid() -> int:
     raise RuntimeError("no Jupyter server process found")
 
 
-def end_session(dry_run: bool = False) -> None:
-    """End the Kaggle session (and its GPU hours) once finish() has uploaded everything:
-    re-checks every upload in the bucket, then stops the Jupyter server. The page then
-    shows an error dialog and "Session Fatal"; reload it. Refuses (and leaves the session
-    running) if anything is missing."""
-    assert S["finished"], "finish() has not completed with the bucket: NOT ending the session"
-    assert not any(p.poll() is None for _, p in S["jobs"]), "queues still running: NOT ending"
-    b = S["bucket"]
-    for name, size in S["uploaded"].items():
-        blob = b.get_blob(name)
-        assert blob is not None and blob.size == size, (
-            f"gs://{b.name}/{name} missing or changed: NOT ending the session")
-        log(f"in the bucket: {name} ({size / 1e9:.2f} GB)")
-    if dry_run:
-        try:
-            log(f"dry run: would stop the Jupyter server (pid {_server_pid()})")
-        except (RuntimeError, OSError) as e:             # not on Kaggle (the Mac has no /proc)
-            log(f"dry run: checks passed; {e}")
-        return
-    pid = _server_pid()
-    log(f"all uploads are in the bucket; ending the session (stopping pid {pid}). "
-        "Reload the page afterwards; check View Active Events once that it is gone")
-    sys.stdout.flush()
-    time.sleep(2)                                        # let the message reach the browser
+def _kill(pid: int, wait: float = 30) -> None:
+    """SIGTERM, then SIGKILL if the process is still there after `wait` seconds."""
     os.kill(pid, signal.SIGTERM)
+    t = time.time()
+    while time.time() - t < wait:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.5)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def end_session(dry_run: bool = False) -> None:
+    """End the Kaggle session and its GPU hours, whatever state it is in: save() first if
+    nothing was saved, report what is and is not in the bucket, then stop the Jupyter
+    server. Never refuses. The page then shows an error dialog and "Session Fatal"."""
+    with _WRAP:
+        if not S["saved"]:
+            try:
+                save(force=True)
+            except Exception:
+                log("save failed:\n" + traceback.format_exc())
+        try:
+            ok = _report()
+        except Exception:
+            ok = False
+            log("report failed:\n" + traceback.format_exc())
+        try:
+            pid = _server_pid()
+        except Exception as e:
+            log(f"cannot end the session: {e}. STOP IT BY HAND (the power button)")
+            return
+        if dry_run:
+            log(f"dry run: would stop the Jupyter server (pid {pid})")
+            return
+        log(("everything is in the bucket" if ok else "NOT everything is in the bucket (above)")
+            + f"; ending the session (stopping pid {pid}). Reload the page afterwards")
+        sys.stdout.flush()
+        time.sleep(0 if os.environ.get("KS_TEST") else 2)    # let the message reach the browser
+        try:
+            _kill(pid, wait=2 if os.environ.get("KS_TEST") else 30)
+        except Exception as e:
+            log(f"could not stop pid {pid} ({e}). STOP THE SESSION BY HAND")
+
+
+def wrap_up(reason: str = "called", dry_run: bool = False) -> None:
+    """Stop the queues, save, upload, end the session: one call, safe to call twice (the
+    main thread and the watchdog): only the first does anything."""
+    if not _WRAP.acquire(blocking=False):
+        log(f"wrap-up ({reason}): already running elsewhere")
+        return
+    try:
+        if S["wrapped"]:
+            return
+        S["wrapped"] = True
+        log(f"WRAP-UP ({reason}): stop the queues, save, upload, end the session")
+        for step in (stop, lambda: save(force=True)):
+            try:
+                step()
+            except Exception:
+                log("wrap-up step failed (going on):\n" + traceback.format_exc())
+        end_session(dry_run=dry_run)
+    finally:
+        _WRAP.release()
+
+
+# --- the watchdog --------------------------------------------------------------------
+
+def _start_watchdog(deadline: float) -> None:
+    """(Re)set the hard deadline, start the watchdog thread once, and (re)start the
+    deadman for the new deadline."""
+    S["deadline"] = deadline
+    S["keep_alive"] = False
+    if S["watchdog"] is None or not S["watchdog"].is_alive():
+        S["watchdog"] = threading.Thread(target=_watchdog, name="ks-watchdog", daemon=True)
+        S["watchdog"].start()
+    _start_deadman(deadline + DEADMAN_MIN * 60)
+    log(f"watchdog: wrap-up {GRACE_MIN} min after the queues end "
+        + ("" if S["jobs"] else f"(or {IDLE_MIN} min after setup with none started) ")
+        + f"or at {datetime.fromtimestamp(deadline):%H:%M} at the latest; ks.keep_alive() cancels")
+
+
+def _watchdog() -> None:
+    """Calls wrap_up() when its time comes; if the main thread holds the lock then (a save()
+    in progress), it tries again at the next check until the session is wrapped up."""
+    ended = None
+    while not S["wrapped"] and not S["keep_alive"]:
+        try:
+            now = time.time()
+            if now >= S["deadline"]:
+                wrap_up("hard deadline")
+            elif S["jobs"]:
+                if all(p.poll() is not None for _, p in S["jobs"]):
+                    ended = ended or now
+                    if now - ended >= GRACE_MIN * 60:
+                        wrap_up(f"every queue ended {GRACE_MIN} min ago")
+                else:
+                    ended = None
+            elif S["t0"] and now - S["t0"] >= IDLE_MIN * 60:
+                wrap_up(f"no queue started within {IDLE_MIN} min of setup")
+        except Exception:
+            log("watchdog error:\n" + traceback.format_exc())
+            try:
+                wrap_up("watchdog error")
+            except Exception:
+                pass
+        if not S["wrapped"]:
+            time.sleep(POLL)
+
+
+def _start_deadman(at: float) -> None:
+    """A detached process (outside the kernel) that kills the Jupyter server at `at`."""
+    if S["deadman"] is not None and S["deadman"].poll() is None:
+        S["deadman"].terminate()
+    try:
+        pid = _server_pid()
+    except (RuntimeError, OSError) as e:
+        log(f"no deadman ({e})")
+        S["deadman"] = None
+        return
+    S["deadman"] = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "--deadman", str(pid), str(at)],
+        stdout=open(WORK / "deadman.log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def keep_alive() -> None:
+    """Switch off the watchdog and the deadman: the session then stays until you end it
+    (ks.wrap_up()) or Kaggle's 12 h limit. For an author who is in the session."""
+    S["keep_alive"] = True
+    if S["deadman"] is not None and S["deadman"].poll() is None:
+        S["deadman"].terminate()
+    log("KEEP-ALIVE: the session will NOT end itself; call ks.wrap_up() when done")
+
+
+def _deadman(pid: int, at: float) -> None:
+    while time.time() < at:
+        time.sleep(min(60, max(0.1, at - time.time())))
+    print(f"{datetime.now():%H:%M:%S} deadman: the session outlived its deadline; stopping pid {pid}",
+          flush=True)
+    try:
+        _kill(pid, wait=30)
+    except ProcessLookupError:
+        pass
+
+
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--deadman":
+    _deadman(int(sys.argv[2]), float(sys.argv[3]))

@@ -115,9 +115,11 @@ def setup() -> None:
 
 def selftest() -> None:
     """kaggle_session.finish(), restore() and end_session(dry_run=True) against the bucket
-    with the Kaggle key, on a fake finished run and a fake paused run of a few MB: the
-    notebook's code path, minus GPUs."""
+    with the Kaggle key, on a fake finished run, a fake failed run (failed.json, no done.json)
+    and a fake paused run of a few MB: the notebook's code path, minus GPUs."""
+    import io
     import shutil
+    import tarfile
     import kaggle_session as ks
     from kaggle_session import bucket_from_key
     pin = gcp.verify()
@@ -135,48 +137,63 @@ def selftest() -> None:
     (done / "best" / "model.safetensors").write_bytes(os.urandom(1_000_000))
     (done / "done.json").write_text("{}")
     (done / "train_log.jsonl").write_text("{}\n")
+    failed = ks.RUNS / "_test-failed"                # a diverged run: best/ and failed.json only
+    (failed / "best").mkdir(parents=True)
+    (failed / "best" / "adapter.safetensors").write_bytes(os.urandom(500_000))
+    (failed / "failed.json").write_text('{"reason": "Diverged: test"}')
+    os.environ["KS_SERVER_PID"] = "999999999"         # end_session(dry_run=True) only names it
     ks.S.update(tag="_test", bucket=b, old=set(), jobs=[], restored=set(), uploaded={},
-                finished=False)
+                failed_uploads={}, finished=False, saved=False, before={}, archives=[])
+    names = []
     try:
-        try:
-            ks.end_session(dry_run=True)
-            raise RuntimeError("end_session ran before finish()")
-        except AssertionError:
-            print("self-test: end_session refuses before finish()")
-        ks.finish()                                # uploads with an MD5 check
+        ks.finish()                                # uploads with an MD5 check, failed run included
+        names = list(ks.S["archives"])
         ks.end_session(dry_run=True)
+        assert ks.S["uploaded"], "nothing was uploaded"
+        raw = subprocess.run(["zstd", "-dc", str(ks.WORK / Path(names[0]).name)],
+                             capture_output=True, check=True).stdout
+        members = [m.name for m in tarfile.open(fileobj=io.BytesIO(raw))]
+        assert any("_test-failed/best" in m for m in members), "the failed run is not in the archive"
+        print("self-test: a failed run (no done.json) is saved; end_session does not refuse")
         want = ks._sizes(paused)
         shutil.rmtree(paused)
         ks.restore("_test-paused")                 # from the bucket
         assert ks._sizes(paused) == want, "restored files differ"
         ks.restore("_test-paused")                 # now from /kaggle/working, checked against the record
-        b.blob("f1/_test/f1_runs.tar.zst").delete()
-        shutil.rmtree(paused)
-        ks.S.update(old={"_test-done"}, uploaded={}, finished=False)
-        ks.finish()                                # nothing new, nothing paused
-        assert not b.blob("f1/_test/f1_runs.tar.zst").exists(), "finish() uploaded with nothing new"
-        print("self-test passed: archive upload, paused-run upload, both restore paths, "
-              "end_session's checks and the nothing-new guard")
+        ks.S.update(saved=False)
+        ks.finish()                                # a second save in the same tag
+        names = list(ks.S["archives"])
+        assert len(names) == 2 and names[0] != names[1], f"archives overwrote each other: {names}"
+        assert all(b.blob(n).exists() for n in names)
+        print("self-test passed: archive upload (a failed run included), paused-run upload, both "
+              "restore paths, end_session without refusal, and a second save that does not overwrite")
     finally:
-        for name in ("f1/_test/f1_runs.tar.zst", "f1/paused/_test-paused.tar.zst",
-                     "f1/paused/_test-paused.json"):
+        for name in names + ["f1/paused/_test-paused.tar.zst", "f1/paused/_test-paused.json"]:
             if b.blob(name).exists():
                 b.blob(name).delete()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def fetch(tag: str, keep: bool, do_import: bool) -> None:
+    """Every archive of the session (f1_runs.tar.zst, and f1_runs-<HHMMSS>.tar.zst when the
+    session saved more than once) to ~/Downloads, the first save first, each imported in turn."""
     pin = gcp.verify()
-    src = gcp.check_gs(f"gs://{pin.bucket}/{PREFIX}{tag}/f1_runs.tar.zst")
-    dst = Path.home() / "Downloads" / f"f1_runs-{tag}.tar.zst"
-    print(f"{src} -> {dst}")
-    subprocess.run(["gcloud", "storage", "cp", src, str(dst), *gcp.gcloud_flags()], check=True)
-    if do_import:
-        subprocess.run([sys.executable, str(ROOT / "scripts" / "f1_data.py"), "import", str(dst)],
-                       check=True)
-    if not keep:
-        gcloud("storage", "rm", src)
-        print("deleted", src, "(the local copy stays:", dst, ")")
+    prefix = gcp.check_gs(f"gs://{pin.bucket}/{PREFIX}{tag}/")
+    r = gcloud("storage", "ls", f"{prefix}f1_runs*.tar.zst", check=False)
+    srcs = [l.strip() for l in r.stdout.splitlines() if l.strip().endswith(".tar.zst")]
+    if not srcs:
+        sys.exit(f"no archives under {prefix} ({(r.stderr or '').strip()})")
+    srcs.sort(key=lambda u: (u.rsplit("/", 1)[-1] != "f1_runs.tar.zst", u))
+    for src in srcs:
+        dst = Path.home() / "Downloads" / src.rsplit("/", 1)[-1].replace("f1_runs", f"f1_runs-{tag}", 1)
+        print(f"{src} -> {dst}")
+        subprocess.run(["gcloud", "storage", "cp", src, str(dst), *gcp.gcloud_flags()], check=True)
+        if do_import:
+            subprocess.run([sys.executable, str(ROOT / "scripts" / "f1_data.py"), "import", str(dst)],
+                           check=True)
+        if not keep:
+            gcloud("storage", "rm", src)
+            print("deleted", src, "(the local copy stays:", dst, ")")
 
 
 def put_model(run: str) -> None:
