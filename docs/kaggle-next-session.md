@@ -4,6 +4,37 @@ The standing rules (settings, the bucket, persistence, limits) are in
 [f1-kaggle-run.md](f1-kaggle-run.md); this file holds only what this session runs.
 It is replaced for each new session; earlier versions are in git.
 
+## Do first in the next session: make the end of a session reliable (author, 2026-12-20)
+
+Session H's two RR@qwen runs diverged at step ~1,400–1,700 and stopped themselves, at about
+midnight. `ks.finish()` returned early ("nothing new and nothing paused": no `done.json`, no
+`last/state.pt`), so `ks.end_session()` refused to end the session, and the best checkpoints
+(step 1044) were never uploaded. Had the author gone to sleep, the idle GPUs would have run
+for hours and used up the weekly quota. The author's rule: **an idle session costs more than
+a lost run**; a new session is always cheap to start.
+
+To implement in `scripts/kaggle_session.py` (and test on the Mac with `KS_*` paths):
+
+1. **Save whatever exists, in any state.** `finish()` packages and uploads every run
+   directory that holds anything: `best/`, `last/`, `train_log.jsonl`, a failed run's
+   partial files, `gpu*.log`. It never returns early because no run finished. A run that
+   crashed, hit the NaN limit or was killed is still saved, marked as failed.
+2. **End the session whatever the outcome.** `end_session()` tries the upload (with a few
+   retries, each step in its own try/except), logs what is and is not in the bucket, and
+   then stops the Jupyter server anyway. No assertion may keep a session alive. If the
+   upload failed, the log says so loudly before the stop, and `/kaggle/working` is the
+   only copy.
+3. **Do not depend on the author being awake.** `ks.run()` starts a watchdog thread that
+   (a) calls the wrap-up (stop → save → upload → end) a few minutes after every queue has
+   exited, and (b) calls it at a hard deadline (start + `--max-minutes` + a margin), even
+   if the queues are still running. `ks.watch()` stays for looking at the log. A cell that
+   needs the author's click must not be the only way to stop the GPUs.
+4. **One call.** `ks.wrap_up()` does all of it (cell 4–6 become one); `ks.end_session()`
+   remains as an alias that now also saves first.
+5. Fix the root cause of the divergence too: RR@qwen's BCE term went from 0.6 to 3–7 and
+   then non-finite. Rerun with `--bce-weight 0` (or fp32 scores); see
+   [reranker-plan.md](reranker-plan.md) §9.
+
 ## Why
 
 Sessions F and G ([reranker-plan.md](reranker-plan.md) §8–9): every fine-tuned cross-encoder
