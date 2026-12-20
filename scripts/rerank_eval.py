@@ -8,6 +8,7 @@
     python scripts/rerank_eval.py sweep [--model RR@bge]               # blend weight, chosen on held-out halves
     python scripts/rerank_eval.py latency --model RR@bge [--n 30] [--device cpu]
     python scripts/rerank_eval.py report                               # results/rerank/<date>.md
+    python scripts/rerank_eval.py deploy --model RR@mini-soft [--weight W] [--signal S]   # the agenda's blend + gate
 
 Models (--model):
   RR@<x>, SET@<x>, PW@<x>   a trained run, imported to .cache/models/<RR-x> by f1_data.py import
@@ -429,6 +430,140 @@ def cmd_sweep(a) -> None:
                                  "date": date.today().isoformat()}) + "\n")
 
 
+# --- the deployed blend: its weight and gate, fitted on all of dev ----------------------------
+
+DEPLOY_FIT = OUT / "deploy_fit.json"
+GATE_SIGNALS = {
+    "blend_z": "the blended top-1's score (a mix of z-scores within the 20)",
+    "first_z": "the first stage's standardized confidence over all icons (max - mean) / std",
+    "ce_top": "the cross-encoder's top logit within the 20",
+}
+
+
+def deploy_lists(model: str) -> tuple:
+    """Every dev task's first-stage list, its pair scores, the full-list z of the fused
+    scores, and its gold. The bundle shows only v2 icons, and v2 has no file for a rejected
+    glyph, so these lists are exactly the bundle's."""
+    from tcr.methods.base import standardized_confidence
+    rows, z = load_first(FIRST)
+    cache = load_cache(model)
+    _, golds = dev_tasks()
+    I, at = z["icons"], {str(t): j for j, t in enumerate(z["task_id"])}
+    out = []
+    for r in rows:
+        have = cache.get(r["task_id"], {})
+        if not all(c in have for c in r["top"]):
+            sys.exit(f"{model}: pair scores missing for {r['task_id']} (rerank_eval.py score --model {model})")
+        j = at[r["task_id"]]
+        full = np.maximum(I @ z["qt"][j], I @ z["qp"][j])
+        out.append({**r, "ce": np.array([have[c] for c in r["top"]], float),
+                    "f": np.array(r["fused"], float), "first_z": standardized_confidence(full),
+                    "gold": golds[r["dataset"]][r["task_id"]]})
+    return out
+
+
+def platt_gate(x: np.ndarray, y: np.ndarray, min_prob: float) -> dict:
+    """P(acceptable | signal) by logistic regression; the threshold where it equals
+    MIN_PROB; the coverage / precision table; log loss, Brier and AUC (in-sample)."""
+    import math
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
+    lr = LogisticRegression().fit(x.reshape(-1, 1), y)
+    a, b = float(lr.coef_[0][0]), float(lr.intercept_[0])
+    p = lr.predict_proba(x.reshape(-1, 1))[:, 1]
+
+    def at(q: float) -> float:
+        if q <= 0 or a <= 0:
+            return -math.inf
+        return (math.log(q / (1 - q)) - b) / a
+
+    table = []
+    for q in sorted({0.0, 0.1, 0.2, 0.3, 0.5, 0.7, min_prob}):
+        t = at(q)
+        shown = x >= t
+        table.append({"min_prob": q, "threshold": round(t, 4) if math.isfinite(t) else None,
+                      "coverage": round(float(shown.mean()), 3),
+                      "precision": round(float(y[shown].mean()), 3) if shown.any() else None})
+    bins = []
+    for lo in np.arange(0, 1, 0.2):
+        m = (p >= lo) & (p < lo + 0.2)
+        if m.any():
+            bins.append({"p": f"{lo:.1f}-{lo + 0.2:.1f}", "n": int(m.sum()),
+                         "mean_p": round(float(p[m].mean()), 3), "rate": round(float(y[m].mean()), 3)})
+    t = at(min_prob)
+    return {"platt": [round(a, 4), round(b, 4)], "threshold": round(t, 4) if math.isfinite(t) else None,
+            "table": table, "bins": bins, "log_loss": round(float(log_loss(y, p)), 4),
+            "brier": round(float(brier_score_loss(y, p)), 4), "auc": round(float(roc_auc_score(y, x)), 4)}
+
+
+def cmd_deploy(a) -> None:
+    """The blend the agenda will run: the first stage's top 20 reranked by MODEL, z-blended
+    with weight w chosen on all of dev (the held-out halves picked 0.40 / 0.35 for mini-soft,
+    `sweep`), and the gate: Platt on each candidate signal against hit@1 (judge grade >= 2,
+    gold + g1-g6), the threshold where P = --min-prob. Writes results/rerank/deploy_fit.json
+    (aggregates only) and the stored ranking <model>.v2+pfuse-max~bw<w>, the reference the
+    bundle is checked against."""
+    from grade_unjudged import stored
+    info = model_info(a.model)
+    if info["kind"] != "ce":
+        sys.exit("deploy: a cross-encoder run (RR@...) only")
+    lists = deploy_lists(a.model)
+
+    def order_of(r, w):
+        s = r["f"] if w == 0 else blend(r["ce"], r["f"], w)
+        return s, np.argsort(-s, kind="stable")
+
+    def ndcg_at(w):
+        return np.mean([silver.task_metrics(r["gold"], [r["top"][i] for i in order_of(r, w)[1]])["ndcg5"]
+                        for r in lists])
+
+    curve = {w: ndcg_at(w) for w in [0.0] + GRID}
+    w = a.weight if a.weight is not None else max(GRID, key=curve.get)
+    print("nDCG@5 by weight: " + " ".join(f"{k}:{v:.4f}" for k, v in curve.items()), file=sys.stderr)
+    out, per, sig, y = [], {}, {k: [] for k in GATE_SIGNALS}, []
+    for r in lists:
+        s, order = order_of(r, w)
+        top = [r["top"][i] for i in order]
+        m = silver.task_metrics(r["gold"], top)
+        per[f"{r['dataset']}/{r['task_id']}"] = m
+        y.append(m["hit1_served"])
+        vals = {"blend_z": float(s[order[0]]), "first_z": float(r["first_z"]), "ce_top": float(r["ce"].max())}
+        for k, v in vals.items():
+            sig[k].append(v)
+        out.append({"task_id": r["task_id"], "dataset": r["dataset"], "top": top[:10],
+                    "scores": [round(float(s[i]), 5) for i in order[:10]],
+                    "signal": round(vals[a.signal], 4) if a.signal else round(vals["blend_z"], 4),
+                    "signals": {k: round(v, 4) for k, v in vals.items()}})
+    y = np.array(y)
+    gates = {k: platt_gate(np.array(v), y, a.min_prob) for k, v in sig.items()}
+    for k, g in gates.items():
+        print(f"\ngate signal {k} ({GATE_SIGNALS[k]}): AUC {g['auc']}, log loss {g['log_loss']}, "
+              f"Brier {g['brier']}, Platt {g['platt']}", file=sys.stderr)
+        for t in g["table"]:
+            mark = "  <-" if t["min_prob"] == a.min_prob else ""
+            print(f"  P ≥ {t['min_prob']:.1f}: signal ≥ {t['threshold']}  shown {t['coverage']:.1%}  "
+                  f"precision {t['precision']}{mark}", file=sys.stderr)
+        print("  calibration: " + "  ".join(f"{b['p']} n={b['n']} p̄={b['mean_p']} rate={b['rate']}"
+                                           for b in g["bins"]), file=sys.stderr)
+    chosen = a.signal or min(gates, key=lambda k: gates[k]["log_loss"])
+    agg = silver.aggregate(per)
+    label = f"{label_of(a.model, 'first')}~bw{w}"
+    folder = stored(f"{FIRST}.v2+pfuse-max").parent
+    write_jsonl(folder / f"{label}.jsonl", out)
+    fit = {"first": FIRST, "model": a.model, "k": K, "weight": w, "curve": {str(k): round(v, 4) for k, v in curve.items()},
+           "n": len(lists), "ndcg5": agg["ndcg5"], "hit1": agg["hit1"], "judged1": agg.get("judged1"),
+           "signal": chosen, "min_prob": a.min_prob, "gates": gates,
+           "fitted_on": f"silver dev, {FIRST} top {K} + {a.model}, z-blend w {w}, {len(lists)} tasks, "
+                        f"acceptable = judge grade >= 2 (gold + {','.join(EXTRA)})",
+           "date": date.today().isoformat()}
+    DEPLOY_FIT.parent.mkdir(parents=True, exist_ok=True)
+    DEPLOY_FIT.write_text(json.dumps(fit, indent=1) + "\n")
+    print(f"\n{label}: w {w} (in-sample best of the grid), nDCG@5 {agg['ndcg5']:.4f} hit@1 {agg['hit1']:.4f} "
+          f"judged@1 {agg.get('judged1')} over {agg['n']} tasks; gate signal {chosen}, threshold "
+          f"{gates[chosen]['threshold']} (coverage {next(t for t in gates[chosen]['table'] if t['min_prob'] == a.min_prob)['coverage']:.1%})"
+          f"\n-> {DEPLOY_FIT}, {folder / label}.jsonl", file=sys.stderr)
+
+
 # --- checks and latency ------------------------------------------------------------------
 
 def _sample(n: int) -> list:
@@ -556,7 +691,7 @@ def cmd_report(a) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["first", "check", "score", "sweep", "latency", "report"])
+    ap.add_argument("cmd", choices=["first", "check", "score", "sweep", "latency", "report", "deploy"])
     ap.add_argument("--first", default=FIRST, help="first stage for `first` and the cross-encoders")
     ap.add_argument("--model", help="RR@x, SET@x, PW@x, RR0@mini|bge|qwen, or ID")
     ap.add_argument("--cands", default="first", choices=["first", "vlm"])
@@ -567,13 +702,17 @@ def main() -> None:
                     help="score: only a fixed subset of this many dev tasks (slow models), stored as <label>~sub<n>")
     ap.add_argument("--blend", type=float, default=0.0,
                     help="score: w × reranker z-score + (1 - w) × first stage's, stored as <label>~b<w>")
+    ap.add_argument("--weight", type=float, default=None, help="deploy: the blend weight (default: best on dev)")
+    ap.add_argument("--signal", default=None, choices=sorted(GATE_SIGNALS),
+                    help="deploy: the gate's signal (default: the lowest log loss)")
+    ap.add_argument("--min-prob", type=float, default=0.2, help="deploy: show the top-1 when P(acceptable) ≥ this")
     a = ap.parse_args()
     if a.device is None:
         a.device = "cpu" if a.cmd == "latency" else "mps"
-    if a.cmd in ("check", "score", "latency") and not a.model:
+    if a.cmd in ("check", "score", "latency", "deploy") and not a.model:
         ap.error(f"{a.cmd} needs --model")
     {"first": cmd_first, "check": cmd_check, "score": cmd_score, "sweep": cmd_sweep,
-     "latency": cmd_latency, "report": cmd_report}[a.cmd](a)
+     "latency": cmd_latency, "report": cmd_report, "deploy": cmd_deploy}[a.cmd](a)
 
 
 if __name__ == "__main__":

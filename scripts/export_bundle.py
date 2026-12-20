@@ -3,6 +3,8 @@
     python scripts/export_bundle.py --method M3 --out DIR [--check] [--keep-rejected]
     python scripts/export_bundle.py --method F1 --run all-large-all3k --out DIR [--check]
         [--precision fp16|fp32|int8] [--min-prob 0.2] [--hf-repo USER/NAME] [--revision REV]
+    python scripts/export_bundle.py --method F1 --run all-large-para-all3k-vkd2 --rerank RR@mini-soft
+        --out DIR [--check] [--check-n 1000] [--rerank-precision fp16|fp32] [--rerank-revision REV]
 
 DIR is typically agentic-org-planner's `icons/task-matcher/`. With --check, the
 exported bundle is compared with the in-repo method on the Realistic tasks: top-1
@@ -20,6 +22,14 @@ F1 (a fine-tuned dual encoder, docs/f1-dual-encoder.md; docs/deployment.md "F1 b
   split (the stored rankings of `F1@<run>.v2+parent`, gold with extra grades g1–g4),
   and the threshold is the z where it equals --min-prob;
 - --check compares the bundle (ONNX query side) with those stored PyTorch rankings.
+
+F1 + a reranker (--rerank RR@<x>; format 2, docs/deployment.md "Format 2"): the title and
+parent views fused by max, the cross-encoder over the top k, the z-blend, and the gate, all
+fitted by `scripts/rerank_eval.py deploy` (results/rerank/deploy_fit.json, which must name
+this run and reranker). The cross-encoder is exported to ONNX in `.cache/onnx/RR-<x>/` (to
+upload as --rerank-repo). --check compares the ONNX cross-encoder with the PyTorch pair
+scores on 200 dev tasks, then the bundle with the stored reference ranking
+`<rerank>.v2+pfuse-max~bw<w>` on a fixed subset of --check-n dev tasks.
 """
 
 from __future__ import annotations
@@ -48,6 +58,8 @@ SILVER_TAG = "2026-11-22-extra"          # holds every current F1 run's +parent 
 EXTRA_GRADES = ("g1", "g2", "g3", "g4")
 RUNNER_CACHE = Path.home() / ".cache" / "ps-task-icons"     # the agenda runner's CACHE_DIR
 HF_USER = "AntonDergunov"
+BLEND_ENCODER_REPO = f"{HF_USER}/task-icon-encoder-e5-large-v2"     # format 2 (author, 2026-12-19)
+RERANK_REPO = f"{HF_USER}/task-icon-reranker-mminilm"
 
 
 def _git_rev() -> str:
@@ -229,6 +241,147 @@ def export_f1_bundle(args) -> dict:
                             source=f"task-concept-retrieval@{_git_rev()}")
 
 
+# --- F1 + a cross-encoder (format 2) -----------------------------------------------------
+
+def _rerank_eval():
+    sys.path.insert(0, str(config.ROOT / "scripts"))
+    import rerank_eval
+    return rerank_eval
+
+
+def export_blend_bundle(args) -> dict:
+    from tcr.finetune import MODELS_DIR, FineTunedMatcher, icon_doc, model_dir
+
+    re_ = _rerank_eval()
+    if not re_.DEPLOY_FIT.exists():
+        sys.exit(f"no {re_.DEPLOY_FIT}: run `rerank_eval.py deploy --model {args.rerank}` first")
+    fit = json.loads(re_.DEPLOY_FIT.read_text())
+    if fit["first"] != f"F1@{args.run}" or fit["model"] != args.rerank:
+        sys.exit(f"{re_.DEPLOY_FIT} was fitted for {fit['first']} + {fit['model']}, "
+                 f"not F1@{args.run} + {args.rerank}")
+    path = model_dir(args.run)
+    rr_path = MODELS_DIR / args.rerank.replace("@", "-")
+    onnx_dir = args.onnx_dir or (config.ROOT / ".cache" / "onnx" / f"F1-{args.run}")
+    rr_dir = config.ROOT / ".cache" / "onnx" / args.rerank.replace("@", "-")
+    t0 = time.time()
+    spec = bundle.export_f1_onnx(path, onnx_dir, args.precision, hf_repo=args.hf_repo or BLEND_ENCODER_REPO,
+                                 revision=args.revision)
+    print(f"ONNX encoder in {onnx_dir} ({spec['model']['size'] / 1e6:.0f} MB, {time.time() - t0:.0f} s)")
+    t0 = time.time()
+    rr_spec = bundle.export_ce_onnx(rr_path, rr_dir, args.rerank_precision, hf_repo=args.rerank_repo,
+                                    revision=args.rerank_revision,
+                                    max_length=json.loads((rr_path / "rr_meta.json").read_text())["max_len"])
+    print(f"ONNX cross-encoder in {rr_dir} ({rr_spec['model']['size'] / 1e6:.0f} MB, {time.time() - t0:.0f} s)")
+    caches = [config.CACHE_DIR / "onnx"]
+    if not args.out.resolve().is_relative_to(config.ROOT):
+        caches.append(RUNNER_CACHE)
+    for s_, d in ((spec, onnx_dir), (rr_spec, rr_dir)):
+        for key in ("model", "tokenizer"):
+            fname = Path(s_[key]["url"]).name if s_[key]["url"] else (
+                f"model_{args.precision if d == onnx_dir else args.rerank_precision}.onnx"
+                if key == "model" else "tokenizer.json")
+            for cache in caches:
+                bundle.place_in_cache(s_[key], d / fname, cache)
+
+    icons = export_icons(args.keep_rejected, version="v2")
+    names = [ic.name for ic in icons]
+    full = FineTunedMatcher(load_icons(version="v2"), path, name=f"F1@{args.run}")
+    row = {n: i for i, n in enumerate(full.names)}
+    matrix = full.matrix[[row[n] for n in names]]
+    del full
+    g = fit["gates"][fit["signal"]]
+    print(f"blend w {fit['weight']}; gate on {fit['signal']} ≥ {g['threshold']} (P ≥ {fit['min_prob']}; "
+          f"silver dev nDCG@5 {fit['ndcg5']}, hit@1 {fit['hit1']})")
+    for t in g["table"]:
+        mark = "  <-" if t["min_prob"] == fit["min_prob"] else ""
+        print(f"  P ≥ {t['min_prob']:.1f}: {fit['signal']} ≥ {t['threshold']}  shown {t['coverage']:.1%}  "
+              f"precision {t['precision']}{mark}")
+    return bundle.export_blend(args.out, names, matrix, [icon_doc(ic) for ic in icons], spec, rr_spec, fit,
+                               source=f"task-concept-retrieval@{_git_rev()}")
+
+
+def check_ce(out: Path, n: int = 200) -> None:
+    """The ONNX cross-encoder against the PyTorch pair scores (rerank_eval.py's cache, MPS) on
+    N dev tasks' first-stage lists: max |Δ logit|, the cross-encoder's own top-1 / top-5 order,
+    and the blended top-1."""
+    re_ = _rerank_eval()
+    m = bundle.BlendBundleMatcher(out)
+    fit = json.loads(re_.DEPLOY_FIT.read_text())
+    rows, _ = re_.load_first(fit["first"])
+    cache = re_.load_cache(fit["model"])
+    rng = np.random.default_rng(0)
+    sample = [rows[i] for i in rng.choice(len(rows), min(n, len(rows)), replace=False)]
+    at = {nm: i for i, nm in enumerate(m.names)}
+    diff, same1, same5, sameb, lat = [], 0, 0, 0, []
+    for r in sample:
+        t0 = time.perf_counter()
+        got = m.cross_encoder.score(r["parent"] or r["title"], [m.docs[at[c]] for c in r["top"]])
+        lat.append((time.perf_counter() - t0) * 1000)
+        ref = np.array([cache[r["task_id"]][c] for c in r["top"]])
+        diff.append(float(np.abs(got - ref).max()))
+        same1 += int(np.argmax(got) == np.argmax(ref))
+        same5 += list(np.argsort(-got)[:5]) == list(np.argsort(-ref)[:5])
+        f = np.array(r["fused"])
+        sameb += int(np.argmax(re_.blend(got, f, fit["weight"])) == np.argmax(re_.blend(ref, f, fit["weight"])))
+    k = len(sample)
+    print(f"\ncross-encoder ONNX vs PyTorch (MPS) on {k} dev tasks' top {fit['k']}:")
+    print(f"  max |Δ logit| median {statistics.median(diff):.4f}, max {max(diff):.4f}")
+    print(f"  same CE top-1 {same1 / k:.1%}, same CE top-5 order {same5 / k:.1%}, "
+          f"same blended top-1 {sameb / k:.1%}")
+    print(f"  latency per task (its {fit['k']} pairs in one batch) p50 {statistics.median(lat):.0f} ms")
+
+
+def check_blend(out: Path, n: int = 1000) -> None:
+    """The bundle (ONNX, as the agenda runs it) against the stored PyTorch reference
+    `<rerank>.v2+pfuse-max~bw<w>` on a fixed subset of N dev tasks (all with N = 0)."""
+    from grade_unjudged import stored as stored_label
+    re_ = _rerank_eval()
+    fit = json.loads(re_.DEPLOY_FIT.read_text())
+    m = bundle.BlendBundleMatcher(out)
+    label = f"{fit['model']}.v2+pfuse-max~bw{fit['weight']}"
+    first_rows, _ = re_.load_first(fit["first"])
+    want = {(r["dataset"], r["task_id"]) for r in (re_.subset(first_rows, n) if n else first_rows)}
+    first = {(r["dataset"], r["task_id"]): r for r in first_rows}
+    ref = [r for r in read_jsonl(stored_label(label)) if (r["dataset"], r["task_id"]) in want]
+    sets = sorted({r["dataset"] for r in ref})
+    by_id = {(d, t["id"]): t for d in sets for t in silver.eval_tasks(d)}
+    golds = silver.with_extra({d: silver.eval_gold(d) for d in sets}, list(re_.EXTRA))
+    gate = m.manifest["gate"]
+    same1 = same20 = shown = 0
+    dz, lat, diffs = [], [], []
+    quality = {"bundle": [], "stored": []}
+    t_start = time.time()
+    for i, r in enumerate(ref):
+        key = (r["dataset"], r["task_id"])
+        t0 = time.perf_counter()
+        d = m.decide_task(by_id[key])
+        lat.append((time.perf_counter() - t0) * 1000)
+        same1 += d["top"][0] == r["top"][0]
+        same20 += set(d["top"]) == set(first[key]["top"])
+        shown += d["icon"] is not None
+        dz.append(abs(d["signals"]["first_z"] - r["signals"]["first_z"]))
+        g = golds[r["dataset"]][r["task_id"]]
+        for side, top in (("bundle", d["top"]), ("stored", r["top"])):
+            mm = silver.task_metrics(g, top)
+            quality[side].append((mm["ndcg5"], mm["hit1"]))
+        if d["top"][0] != r["top"][0]:
+            diffs.append((r["dataset"], r["task_id"], r["top"][0], d["top"][0]))
+        if (i + 1) % 100 == 0:
+            print(f"  {i + 1}/{len(ref)} in {(time.time() - t_start) / 60:.1f} min", file=sys.stderr, flush=True)
+    k = len(ref)
+    print(f"\n{k} dev tasks: bundle (ONNX) vs stored {label} (PyTorch)")
+    print(f"  top-1 agreement {same1 / k:.1%}; same first-stage top {fit['k']} set {same20 / k:.1%}")
+    print(f"  shown {shown / k:.1%} (gate {gate['signal']} ≥ {gate['threshold']}); "
+          f"|Δ first_z| median {statistics.median(dz):.4f}, max {max(dz):.4f}")
+    for side, lab in (("bundle", "bundle (ONNX)"), ("stored", "stored (PyTorch)")):
+        q_ = np.array(quality[side])
+        print(f"  silver {lab:17s} nDCG@5 {q_[:, 0].mean():.4f}  hit@1 {q_[:, 1].mean():.4f}")
+    print(f"  latency per task p50 {statistics.median(lat):.0f} ms, p95 {sorted(lat)[int(0.95 * (k - 1))]:.0f} ms "
+          f"(cross-encoder loaded {m.ce_loads}x)")
+    for ds, tid, a, b in diffs[:10]:      # ids and icon names only: dev text may be private
+        print(f"    {ds}/{tid}: {a} -> {b}")
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--method", default="M3", choices=["M1", "M3", "F1"])
@@ -246,8 +399,26 @@ def main(argv=None) -> None:
     ap.add_argument("--hf-repo", default=None,
                     help=f"Hugging Face repo the encoder is uploaded to (default {HF_USER}/task-icon-encoder-e5-<size>-interim)")
     ap.add_argument("--revision", default="main", help="the repo revision the manifest's URLs pin")
+    ap.add_argument("--rerank", default=None, help="F1 + this cross-encoder run (RR@<x>): a format-2 bundle")
+    ap.add_argument("--rerank-precision", default="fp16", choices=["fp16", "fp32"])
+    ap.add_argument("--rerank-repo", default=RERANK_REPO)
+    ap.add_argument("--rerank-revision", default="main")
+    ap.add_argument("--check-n", type=int, default=1000,
+                    help="--rerank --check: dev tasks in the fixed subset (0: all of dev)")
+    ap.add_argument("--check-only", action="store_true", help="run --check on the bundle in --out, no export")
     args = ap.parse_args(argv)
 
+    if args.rerank:
+        if args.method != "F1" or not args.run:
+            ap.error("--rerank needs --method F1 --run <tag>")
+        if not args.check_only:
+            manifest = export_blend_bundle(args)
+            size = sum(p.stat().st_size for p in args.out.iterdir()) / 1e6
+            print(f"wrote {args.out} ({manifest['tag']}, {size:.1f} MB)")
+        if args.check or args.check_only:
+            check_ce(args.out)
+            check_blend(args.out, args.check_n)
+        return
     if args.method == "F1":
         if not args.run:
             ap.error("--method F1 needs --run")

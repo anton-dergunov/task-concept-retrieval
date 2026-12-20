@@ -162,3 +162,80 @@ def test_f1_tokenizer_ships_without_padding(tmp_path):
     assert spec["max_length"] == 64
     again = bundle.export_f1_onnx(ckpt, out, "fp16", hf_repo="u/r")
     assert again["tokenizer"]["sha256"] == spec["tokenizer"]["sha256"]   # byte-stable
+
+
+# --- format 2: two views fused by max, a cross-encoder over the top k --------------------
+
+RR_SPEC = {"name": "stub-ce", "max_length": 256, "truncation": "only_second", "pad_token": "<pad>",
+           "model": {"url": "https://example.org/r/model_fp16.onnx", "sha256": "12" * 32, "size": 1},
+           "tokenizer": {"url": "https://example.org/r/tokenizer.json", "sha256": "34" * 32, "size": 1}}
+NAMES = ["savings", "dentistry", "grocery"]
+DOCS = ["a piggy bank", "a tooth", "a basket"]
+
+
+def _fit(weight=0.5, signal="first_z", threshold=0.0):
+    table = [{"min_prob": 0.2, "threshold": threshold, "coverage": 1.0, "precision": 0.8}]
+    return {"k": 3, "weight": weight, "signal": signal, "min_prob": 0.2, "fitted_on": "test",
+            "gates": {signal: {"threshold": threshold, "platt": [1.0, 0.0], "table": table}}}
+
+
+class _TextEncoder:
+    """Text -> a basis vector by keyword (none: a flat vector)."""
+
+    def __init__(self):
+        self.seen = []
+
+    def encode(self, texts, prefix=""):
+        out = []
+        for t in texts:
+            self.seen.append(t)
+            v = np.full(4, 0.05, dtype=np.float32)
+            for i, w in enumerate(["money", "dentist", "shop"]):
+                if w in t.lower():
+                    v[i] = 1.0
+            out.append(v / np.linalg.norm(v))
+        return np.array(out)
+
+
+class _CE:
+    def __init__(self, logits):
+        self.logits, self.calls = logits, []
+
+    def score(self, query, docs):
+        self.calls.append(query)
+        return np.array([self.logits[DOCS.index(d)] for d in docs], dtype=np.float32)
+
+
+def test_blend_bundle_round_trip(tmp_path):
+    m = bundle.export_blend(tmp_path, NAMES, np.eye(3, 4), DOCS, SPEC, RR_SPEC, _fit(weight=0.4))
+    assert m["format"] == 2 and m["tag"].startswith("F1RR-")
+    assert m["query"]["inputs"] == ["title", "parents"]          # what the agenda sends
+    ce = _CE([0.0, 0.0, 3.0])
+    enc = _TextEncoder()
+    got = bundle.BlendBundleMatcher(tmp_path, encoder=enc, cross_encoder=ce).decide_task(
+        {"title": "Save money", "parents": ["Shop"]})
+    # the same arithmetic as rerank_eval.py's blend over the first stage's top 3
+    f = np.maximum(np.eye(3, 4) @ enc.encode(["Save money"])[0], np.eye(3, 4) @ enc.encode(["Shop: Save money"])[0])
+    order = np.argsort(-f)
+    want = 0.4 * bundle.zscore(np.array([0.0, 0.0, 3.0])[order]) + 0.6 * bundle.zscore(f[order])
+    assert got["top"][0] == NAMES[order[np.argmax(want)]]
+    assert ce.calls == ["Shop: Save money"]
+
+
+def test_blend_first_z_gate_skips_the_cross_encoder(tmp_path):
+    bundle.export_blend(tmp_path, NAMES, np.eye(3, 4), DOCS, SPEC, RR_SPEC, _fit(threshold=99.0))
+    ce = _CE([0.0, 0.0, 0.0])
+    got = bundle.BlendBundleMatcher(tmp_path, encoder=_TextEncoder(), cross_encoder=ce).decide_task(
+        {"title": "Book the dentist"})
+    assert got["icon"] is None and ce.calls == []
+
+
+def test_blend_tag_covers_weight_and_threshold_not_urls(tmp_path):
+    def tag(fit, rr=RR_SPEC):
+        return bundle.export_blend(tmp_path, NAMES, np.eye(3, 4), DOCS, SPEC, rr, fit)["tag"]
+    t1 = tag(_fit())
+    moved = {**RR_SPEC, "model": {**RR_SPEC["model"], "url": "https://example.org/x/model_fp16.onnx"}}
+    assert tag(_fit(), moved) == t1
+    assert tag(_fit(weight=0.3)) != t1
+    assert tag(_fit(threshold=1.5)) != t1
+

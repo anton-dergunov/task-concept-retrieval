@@ -398,8 +398,13 @@ fused score: mini-res 0.24, mini 0.41, mini-vlm 0.42, mini-soft 0.48.
    the fix were incomplete, both would fail within ~10 min, at the first step. Cells in
    [kaggle-next-session.md](kaggle-next-session.md). Scored on the 1k subset, blended, and set
    against mini-soft and bge-soft.
-2. **The newest models in Emacs.** The agenda still runs F1@all-large-all3k (2026-11-22) with
-   one view. Next: the first stage F1@all-large-para-all3k-vkd2, its two views fused by max,
+2. **The newest models in Emacs. Built 2026-12-19** (deployment.md "Format 2"): a format-2
+   bundle, F1@all-large-para-all3k-vkd2 with two views fused by max + RR@mini-soft over its
+   top 20, w 0.40 fitted on all of dev, the gate on the first stage's full-list z (best AUC
+   and calibration of three signals; still 100% shown at P ≥ 0.2). Silver dev 0.679 / 0.812;
+   the ONNX bundle agrees with PyTorch on 99.3% of top-1s (300 dev tasks), silver unchanged.
+   Left for the author: the HF upload and the copy into the agenda. The plan as it was:
+   the agenda still ran F1@all-large-all3k (2026-11-22) with one view. Next: the first stage F1@all-large-para-all3k-vkd2, its two views fused by max,
    blended with RR@mini-soft (w ≈ 0.4), and the gate refitted on the blend. The runner
    (agentic-org-planner) learns a second ONNX graph. The work is in a fresh session, from
    [export-blend-handoff.md](export-blend-handoff.md). Default reranker: mini-soft. bge-soft

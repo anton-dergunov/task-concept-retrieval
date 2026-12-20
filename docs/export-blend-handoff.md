@@ -1,5 +1,11 @@
 # Hand-off: the newest big model and its reranker in the Emacs agenda (2026-12-19)
 
+> **Status (2026-12-19, same day):** steps 1–5 done, the bundle built and checked; the
+> author's answers: mini-soft, short-lived process, new HF repos `task-icon-encoder-e5-large-v2`
+> and `task-icon-reranker-mminilm`. Left: the HF upload, re-export with `--revision`, the bundle
+> into `icons/task-matcher/`, the agenda in Emacs once (the author). Results: deployment.md
+> "Format 2" and "Deployed".
+
 For a fresh session. Background: [reranker-plan.md](reranker-plan.md) §8–10;
 the export so far: [deployment.md](deployment.md).
 

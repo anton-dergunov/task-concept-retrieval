@@ -82,6 +82,33 @@ load the tail grows (p95 348 ms), so the runner should keep 4 threads, or encode
 one at a time at low priority. The remaining ~100–300 ms could pay for a second stage,
 e.g. a small cross-encoder reranking the top-k (fine-tuning-plan.md "Two stages").
 
+### Built for the agenda (2026-12-19): format 2
+
+**F1@all-large-para-all3k-vkd2 + RR@mini-soft**, bundle tag `F1RR-d5c3a3b74ded` (8.5 MB; the
+encoder fp16 ONNX 1.1 GB, the cross-encoder fp16 ONNX 236 MB; "Format 2" below). It waits
+for the Hugging Face upload before it goes into `icons/task-matcher/`
+(export-blend-handoff.md). Silver dev (3,230 tasks, gold + g1–g6): nDCG@5 0.679, hit@1 0.812,
+against 0.612 / 0.714 for the bundle it replaces. Checks on the Mac, under `nice` and load
+7–19:
+
+| check | result |
+|---|---|
+| ONNX cross-encoder (fp16) vs PyTorch pair scores, 200 dev tasks × 20 | max \|Δ logit\| 0.005; same CE top-1 100%, top-5 order 99.5%, blended top-1 100% |
+| bundle vs stored `RR@mini-soft.v2+pfuse-max~bw0.4` (PyTorch), 300 dev tasks (fixed subset) | top-1 99.3% (2 differ, one between near-identical glyphs); silver 0.673 / 0.833 on both; \|Δ first_z\| median 0.0008 |
+| the runner (Homebrew python3, onnxruntime 1.27) vs `BundleMatcher` (1.30), 200 Realistic tasks | 200 / 200 identical |
+| the runner, one task (load + both models) | 5.8 s, max RSS 2.5 GB, peak footprint 4.8 GB (format 1: 4.2 s, 2.2 GB, 2.8 GB) |
+| the runner, 200 tasks in one process | 426 s (≈ 2.1 s per task), max RSS 3.5 GB, peak footprint 5.2 GB |
+| the cross-encoder alone, one task's 20 pairs | 1.4–2.5 s depending on load; fp32 is no faster than fp16 (1.4 vs 1.6 s side by side) |
+
+The cross-encoder dominates: each pair is cut at 256 tokens, so a task runs 20 × 256 tokens.
+It costs ~1.3–1.6 GB of memory whatever onnxruntime's arena settings, as the hand-off's
+"+1.1 GB" for PyTorch predicted. The full checks (all 3,230 dev tasks, all 623 Realistic) would
+take ~1.5 h of Mac CPU at this speed and were cut to the subsets above.
+
+**When it lands, the new tag discards every cached icon**, so the agenda re-matches every
+task it shows, in batches, at ~2 s per task (format 1: ~0.2 s). Rendering never waits for
+it, but the first agenda views after the switch keep the Mac busy for a few minutes.
+
 ### Deployed (2026-11-22)
 
 **Big model: F1@all-large-all3k is the agenda's matcher**, bundle tag `F1-df69a05fab6d`, in
@@ -155,6 +182,55 @@ nice .venv/bin/python scripts/export_bundle.py --method F1 --run all-kd-final --
 - **Tag:** the encoder files' URLs are not part of the tag, because their sha256 already names
   them, so pinning a Hugging Face revision keeps the agenda's cached icons.
 
+## Format 2: two query views and a reranker
+
+```bash
+nice .venv/bin/python scripts/rerank_eval.py deploy --model RR@mini-soft     # w and the gate
+nice .venv/bin/python scripts/export_bundle.py --method F1 --run all-large-para-all3k-vkd2 \
+    --rerank RR@mini-soft --out ../../products/agentic-org-planner/icons/task-matcher --check
+```
+
+A format-2 bundle runs reranker-plan.md §8's best system:
+
+1. **First stage, two views.** The title view and, when the task has a parent, the parent
+   view (`<parent>: <title>`) are each encoded and scored against every icon. The score is
+   the elementwise max (silver's `pfuse-max`). With no parent the title is encoded once.
+2. **Gate.** `gate.signal` is `first_z`: (max − mean) / std of the fused scores over all
+   icons, Platt-fitted on silver dev. When it is under the threshold the runner answers
+   "no icon" before loading the cross-encoder. Of the three candidate signals it had the
+   best AUC and calibration (`rerank_eval.py deploy` prints all three):
+
+   | signal | AUC | log loss | threshold at P = 0.2 | shown |
+   |---|---:|---:|---:|---:|
+   | first_z, the first stage's full-list z | 0.737 | 0.427 | 2.70 | 100% |
+   | blend_z, the blended top-1 | 0.656 | 0.459 | −0.42 | 100% |
+   | ce_top, the cross-encoder's top logit | 0.627 | 0.468 | −3.14 | 100% |
+
+   At `min_prob` 0.2 every dev task shows an icon, as before (precision 81.2%). At 0.7,
+   first_z would show 80.6% of tasks at 86.3% precision.
+3. **Cross-encoder.** RR@mini-soft scores (query, icon description) for the top 20, the
+   query being the parent view when there is one. The descriptions are `docs.jsonl`
+   (`tcr.finetune.icon_doc`, in `names.txt` order). The tokenizer truncates only the
+   description (`only_second`, 256 tokens in all) and pads within the task's batch of 20;
+   tasks are never batched together. The graph is loaded lazily, once per process.
+4. **Blend.** `w · z(cross-encoder) + (1 − w) · z(first stage)`, z-scores within the 20,
+   `w` = 0.40 (the best of the 0.05 grid on all of dev; the held-out halves chose 0.40 and
+   0.35). On silver dev: nDCG@5 0.679, hit@1 0.812 (first stage alone 0.661 / 0.782).
+
+The manifest keeps `query.inputs` (`title`, `parents`): the agenda reads it to decide which
+fields to send, so Emacs needed no change. `rerank` holds the cross-encoder's files (URL +
+sha256), `k`, `weight` and the tokenizer settings; `gate` holds the signal and threshold,
+which are part of the tag; `gate_fit` records how they were fitted.
+
+No rejected glyph can enter the 20: v2 has no description for any of them, so the
+bundle's candidate lists are exactly the evaluated ones.
+
+**fp16 export of e5-large.** The fp32 trace passes the 6 GB a job may use on the Mac
+(memguard pauses it). The encoder is now traced from the fp16 model. That trace is not fp16
+throughout: constant folding stores the transposed Linear weights as fp32, the layers after
+them compute in fp32, and the file is 1.7 GB. onnxruntime's fp16 converter then makes every
+float tensor fp16, as it did for the fp32 trace (1.1 GB). Peak memory ~3.7 GB.
+
 ## Publishing the encoder (Hugging Face)
 
 The author uploads the files. The repos are public and marked interim in their model cards
@@ -172,6 +248,24 @@ hf upload AntonDergunov/task-icon-encoder-e5-small-interim .cache/onnx/F1-all-kd
 python3 -c "from huggingface_hub import HfApi; a = HfApi(); \
   [print(r, a.model_info(r).sha) for r in ('AntonDergunov/task-icon-encoder-e5-large-interim', \
    'AntonDergunov/task-icon-encoder-e5-small-interim')]"
+```
+
+The format-2 bundle (2026-12-19) has two new repos, so the interim repo the old bundle
+downloads from stays untouched:
+
+```bash
+hf repos create AntonDergunov/task-icon-encoder-e5-large-v2 --public
+hf upload AntonDergunov/task-icon-encoder-e5-large-v2 .cache/onnx/F1-all-large-para-all3k-vkd2 . \
+    --commit-message "F1@all-large-para-all3k-vkd2 encoder (fp16 ONNX) and format-2 bundle"
+hf repos create AntonDergunov/task-icon-reranker-mminilm --public
+hf upload AntonDergunov/task-icon-reranker-mminilm .cache/onnx/RR-mini-soft . \
+    --commit-message "RR@mini-soft cross-encoder (fp16 ONNX)"
+python3 -c "from huggingface_hub import HfApi; a = HfApi(); \
+  [print(r, a.model_info(r).sha) for r in ('AntonDergunov/task-icon-encoder-e5-large-v2', \
+   'AntonDergunov/task-icon-reranker-mminilm')]"
+nice .venv/bin/python scripts/export_bundle.py --method F1 --run all-large-para-all3k-vkd2 \
+    --rerank RR@mini-soft --revision <encoder sha> --rerank-revision <reranker sha> \
+    --out ../../products/agentic-org-planner/icons/task-matcher
 ```
 
 The manifests' URLs then pin the revision: re-export with `--revision <sha>` (the ONNX is

@@ -230,8 +230,12 @@ def _tag(out_dir: Path, files: Sequence[str], manifest: dict, method: str) -> st
     """Cache identity: a consumer that caches answers drops them when this changes.
     It covers everything that decides an answer: the matrices and every setting
     (encoder, query, fusion), but not `source`, which changes with every commit, nor
-    the encoder files' URLs: their sha256 already names them, so moving a file (e.g.
-    pinning a Hugging Face revision) keeps the agenda's cached icons."""
+    the model files' URLs: their sha256 already names them, so moving a file (e.g.
+    pinning a Hugging Face revision) keeps the agenda's cached icons. A format-1 `gate`
+    is a record of how fusion.threshold was set; format 2's holds the threshold itself
+    (its record is `gate_fit`)."""
+    skip = {"source", "gate_fit"} | ({"gate"} if manifest.get("format", 1) == 1 else set())
+
     def strip(v):
         if isinstance(v, dict):
             return {k: strip(x) for k, x in v.items() if k != "url"}
@@ -239,8 +243,8 @@ def _tag(out_dir: Path, files: Sequence[str], manifest: dict, method: str) -> st
     digest = hashlib.sha256()
     for f in files:
         digest.update((out_dir / f).read_bytes())
-    digest.update(json.dumps({k: (strip(v) if k == "encoder" else v)
-                              for k, v in manifest.items() if k not in ("source", "gate")},
+    digest.update(json.dumps({k: (strip(v) if k in ("encoder", "rerank") else v)
+                              for k, v in manifest.items() if k not in skip},
                              sort_keys=True).encode())
     return f"{method}-{digest.hexdigest()[:12]}"
 
@@ -309,45 +313,24 @@ def export_f1_onnx(model_path: Path, out_dir: Path, precision: str = "fp16",
     in OUT_DIR (the folder that is uploaded to Hugging Face as HF_REPO). Returns the
     manifest's encoder spec. An existing ONNX file is reused, not rebuilt.
 
-    fp32 is exported first (with external data: e5-large's fp32 weights are over
-    protobuf's 2 GB), then converted: fp16 with onnxruntime's converter (inputs and
-    output stay fp32), int8 with dynamic quantization. Each step runs on its own, so
-    only one copy of the weights is in memory at a time."""
-    import shutil
-
+    fp16 is traced from the fp16 model; fp32 and int8 export fp32 first (with external
+    data: e5-large's fp32 weights are over protobuf's 2 GB), then convert
+    (`_onnx_at_precision`)."""
     if precision not in F1_PRECISIONS:
         raise ValueError(f"precision must be one of {F1_PRECISIONS}")
     meta = json.loads((model_path / "f1_meta.json").read_text())
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / f"model_{precision}.onnx"
-    if not target.exists():
-        tmp = out_dir / ".fp32"
-        fp32 = tmp / "model.onnx"
-        if not fp32.exists():
-            _torch_to_onnx(model_path, fp32)
-        if precision == "fp32":
-            if any(tmp.glob("*.data")) or fp32.stat().st_size > 2_000_000_000:
-                raise ValueError("fp32 needs external data for this model; the runner "
-                                 "loads one file, so use fp16")
-            shutil.move(str(fp32), target)
-        elif precision == "fp16":
-            import onnx
-            from onnxruntime.transformers.float16 import convert_float_to_float16
-            # Shape inference on the file: in memory it serializes the model, which
-            # fails past protobuf's 2 GB (e5-large).
-            shaped = tmp / "shaped.onnx"
-            onnx.shape_inference.infer_shapes_path(str(fp32), str(shaped))
-            model = onnx.load(str(shaped))
-            model = convert_float_to_float16(model, keep_io_types=True, disable_shape_infer=True)
-            onnx.save(model, str(target.with_suffix(".part")))
-            del model
-            target.with_suffix(".part").replace(target)
-        else:
-            from onnxruntime.quantization import QuantType, quantize_dynamic
-            quantize_dynamic(str(fp32), str(target.with_suffix(".part")),
-                             weight_type=QuantType.QInt8)
-            target.with_suffix(".part").replace(target)
-        shutil.rmtree(tmp, ignore_errors=True)
+    if precision == "fp16":
+        # Traced in fp16 directly: the fp32 trace of e5-large passes the 6 GB a job may
+        # use on the Mac (memguard); fp16 holds half the weights and needs no conversion.
+        if not target.exists():
+            part = target.with_suffix(".part")
+            _torch_to_onnx(model_path, part, half=True)
+            _to_fp16(part, part)
+            part.replace(target)
+    else:
+        _onnx_at_precision(lambda fp32: _torch_to_onnx(model_path, fp32), out_dir, target, precision)
     # The checkpoint's tokenizer.json keeps training's padding (to a multiple of 8). The
     # runner feeds every id with attention mask 1, so pads would be mean-pooled into the
     # vector (top-1 agreement with PyTorch fell to 78%). Shipped with padding and
@@ -369,9 +352,56 @@ def export_f1_onnx(model_path: Path, out_dir: Path, precision: str = "fp16",
     }
 
 
-def _torch_to_onnx(model_path: Path, out: Path) -> None:
-    """The checkpoint's transformer as fp32 ONNX: (input_ids, attention_mask) ->
-    last_hidden_state, dynamic batch and sequence axes."""
+def _onnx_at_precision(build_fp32, out_dir: Path, target: Path, precision: str) -> None:
+    """TARGET as ONNX at PRECISION, unless it exists: BUILD_FP32(path) writes the fp32
+    graph (to a temporary folder in OUT_DIR), then it is converted: fp16 with
+    onnxruntime's converter (inputs and outputs stay fp32), int8 with dynamic
+    quantization. Each step runs on its own, so only one copy of the weights is in
+    memory at a time."""
+    import shutil
+
+    if target.exists():
+        return
+    tmp = out_dir / ".fp32"
+    fp32 = tmp / "model.onnx"
+    if not fp32.exists():
+        build_fp32(fp32)
+    if precision == "fp32":
+        if any(tmp.glob("*.data")) or fp32.stat().st_size > 2_000_000_000:
+            raise ValueError("fp32 needs external data for this model; the runner "
+                             "loads one file, so use fp16")
+        shutil.move(str(fp32), target)
+    elif precision == "fp16":
+        _to_fp16(fp32, target.with_suffix(".part"))
+        target.with_suffix(".part").replace(target)
+    else:
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+        quantize_dynamic(str(fp32), str(target.with_suffix(".part")),
+                         weight_type=QuantType.QInt8)
+        target.with_suffix(".part").replace(target)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _to_fp16(src: Path, dst: Path) -> None:
+    """onnxruntime's fp16 converter on the graph in SRC (inputs and outputs stay fp32).
+    The fp16 trace is not fp16 throughout: its constant folding stores the transposed
+    Linear weights as fp32, and the layers after them compute in fp32 (1.7 GB for
+    e5-large). The converter makes every float tensor and Cast fp16, as for an fp32
+    trace. Shape inference runs on the file: in memory it serializes the model, which
+    fails past protobuf's 2 GB."""
+    import onnx
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+    shaped = dst.with_name(dst.name + ".shaped")
+    onnx.shape_inference.infer_shapes_path(str(src), str(shaped))
+    model = onnx.load(str(shaped))
+    shaped.unlink()
+    model = convert_float_to_float16(model, keep_io_types=True, disable_shape_infer=True)
+    onnx.save(model, str(dst))
+
+def _torch_to_onnx(model_path: Path, out: Path, half: bool = False) -> None:
+    """The checkpoint's transformer as ONNX: (input_ids, attention_mask) ->
+    last_hidden_state (float32), dynamic batch and sequence axes. HALF: fp16 weights and
+    activations (traced from the fp16 model; the output is cast back to fp32)."""
     import torch
     from transformers import AutoModel, AutoTokenizer
 
@@ -381,10 +411,11 @@ def _torch_to_onnx(model_path: Path, out: Path) -> None:
             self.m = m
 
         def forward(self, input_ids, attention_mask):
-            return self.m(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+            return self.m(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state.float()
 
     tok = AutoTokenizer.from_pretrained(model_path)
-    model = _Hidden(AutoModel.from_pretrained(model_path, torch_dtype=torch.float32).eval())
+    model = _Hidden(AutoModel.from_pretrained(
+        model_path, dtype=torch.float16 if half else torch.float32).eval())
     enc = tok(["query: book a dentist appointment"], return_tensors="pt")
     out.parent.mkdir(parents=True, exist_ok=True)
     with torch.inference_mode():
@@ -441,6 +472,126 @@ def place_in_cache(spec: dict, path: Path, cache_dir: Path) -> Path:
         except OSError:
             shutil.copyfile(path, dest)
     return dest
+
+
+# --- Format 2: two query views fused by max, then a cross-encoder over the top k ----
+#
+# docs/deployment.md "Format 2". The first stage scores every icon with the title view
+# and the parent view ("parent: title"; the title view when there is no parent) and
+# keeps the elementwise max. A cross-encoder scores (query, icon document) for its top
+# k, the query being the parent view; the shown order is
+#     w * z(cross-encoder) + (1 - w) * z(first stage),   z within the k,
+# and the gate reads one signal (manifest gate.signal): the first stage's (max - mean)
+# / std over all icons ("first_z"; the cross-encoder then runs only when the gate
+# shows an icon), the blended top-1 ("blend_z") or the cross-encoder's top logit
+# ("ce_top"). scripts/rerank_eval.py `deploy` fits w and the gate.
+
+BLEND_FORMAT = 2
+
+
+def _ce_to_onnx(model_path: Path, out: Path) -> list:
+    """A sequence-classification checkpoint as fp32 ONNX: (input_ids, attention_mask
+    [, token_type_ids]) -> logits (batch, 1), dynamic batch and sequence axes."""
+    import torch
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(model_path)
+    names = [n for n in ("input_ids", "attention_mask", "token_type_ids") if n in tok.model_input_names]
+
+    class _Logits(torch.nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self.m = m
+
+        def forward(self, *xs):
+            return self.m(**dict(zip(names, xs))).logits
+
+    model = _Logits(AutoModelForSequenceClassification.from_pretrained(
+        model_path, num_labels=1, torch_dtype=torch.float32).eval())
+    enc = tok(["book a dentist appointment"] * 2, ["a tooth", "a basket of groceries to buy"],
+              padding=True, return_tensors="pt")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    axes = {n: {0: "batch", 1: "seq"} for n in names}
+    with torch.inference_mode():
+        torch.onnx.export(model, tuple(enc[n] for n in names), str(out), input_names=names,
+                          output_names=["logits"], dynamic_axes={**axes, "logits": {0: "batch"}},
+                          opset_version=17, dynamo=False)
+    return names
+
+
+def export_ce_onnx(model_path: Path, out_dir: Path, precision: str = "fp16", hf_repo: str = "",
+                   revision: str = "main", max_length: int = 256) -> dict:
+    """Export cross-encoder MODEL_PATH (a round 7 RR@ run) as `model_<precision>.onnx` +
+    `tokenizer.json` in OUT_DIR (the folder uploaded to Hugging Face as HF_REPO). Returns
+    the manifest's rerank model spec (without the bundle's own settings). The tokenizer
+    ships with truncation and padding off, as the encoder's does; the runner sets pair
+    truncation (only the document is cut, to MAX_LENGTH tokens in all) and pads within
+    a task's batch, as training's tokenizer call did."""
+    if precision not in F1_PRECISIONS:
+        raise ValueError(f"precision must be one of {F1_PRECISIONS}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / f"model_{precision}.onnx"
+    _onnx_at_precision(lambda fp32: _ce_to_onnx(model_path, fp32), out_dir, target, precision)
+    tok = json.loads((model_path / "tokenizer.json").read_text(encoding="utf-8"))
+    pad = (tok.get("padding") or {}).get("pad_token") or "<pad>"
+    tok["padding"] = tok["truncation"] = None
+    (out_dir / "tokenizer.json").write_text(json.dumps(tok, ensure_ascii=False), encoding="utf-8")
+    meta = json.loads((model_path / "rr_meta.json").read_text())
+
+    def url(name: str) -> str:
+        return HF_RESOLVE.format(repo=hf_repo, revision=revision, file=name) if hf_repo else ""
+    return {
+        "name": f"{meta['run']} (fine-tuned {meta['base_model']}, ONNX {precision})",
+        "model": _file_spec(target, url(target.name)),
+        "tokenizer": _file_spec(out_dir / "tokenizer.json", url("tokenizer.json")),
+        "max_length": max_length,
+        "truncation": "only_second",
+        "pad_token": pad,
+    }
+
+
+def export_blend(out_dir: Path, names: Sequence[str], matrix: np.ndarray, docs: Sequence[str],
+                 encoder_spec: dict, rerank_spec: dict, fit: dict, source: str = "") -> dict:
+    """Write a format-2 bundle: the first stage's icon matrix (fp16) and a zero prior, the
+    cross-encoder's icon documents (`docs.jsonl`, one {"name", "doc"} per line in
+    names.txt order), and the manifest with the blend weight and the gate from FIT
+    (rerank_eval.py deploy's deploy_fit.json)."""
+    if len(docs) != len(names):
+        raise ValueError("one document per icon")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "names.txt").write_text("\n".join(names) + "\n", encoding="utf-8")
+    np.save(out_dir / "dense.npy", np.asarray(matrix, dtype=np.float16))
+    np.save(out_dir / "prior.npy", np.zeros(len(names), dtype=np.float32))
+    with open(out_dir / "docs.jsonl", "w", encoding="utf-8") as f:
+        for n, d in zip(names, docs):
+            f.write(json.dumps({"name": n, "doc": d}, ensure_ascii=False) + "\n")
+    if (out_dir / "bm25.npz").exists():
+        (out_dir / "bm25.npz").unlink()
+    files = ["names.txt", "dense.npy", "prior.npy", "docs.jsonl"]
+    g = fit["gates"][fit["signal"]]
+    row = next(t for t in g["table"] if t["min_prob"] == fit["min_prob"])
+    manifest = {
+        "format": BLEND_FORMAT,
+        "method": "F1+RR",
+        "source": source,
+        "descriptions": "v2",
+        "icons": "names.txt",
+        "encoder": encoder_spec,
+        # `inputs` tells the agenda which task fields to send; `views` how they are used
+        "query": {"inputs": ["title", "parents"], "views": ["title", "parent"], "fuse": "max",
+                  "normalize": "org-plain", "body_chars": 400},
+        "dense": {"matrix": "dense.npy", "prior": "prior.npy"},
+        "rerank": {**rerank_spec, "docs": "docs.jsonl", "k": int(fit["k"]), "query_view": "parent",
+                   "weight": float(fit["weight"])},
+        "bm25": None,
+        "gate": {"signal": fit["signal"],
+                 "threshold": g["threshold"] if g["threshold"] is not None else -1e9},
+        "gate_fit": {"min_prob": fit["min_prob"], "fitted_on": fit["fitted_on"], "platt": g["platt"],
+                     "coverage": row["coverage"], "precision": row["precision"]},
+    }
+    manifest = {"tag": _tag(out_dir, files, manifest, "F1RR"), **manifest}
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
 
 
 # --- Scoring with a bundle (the runner's logic, as Matchers) ----------------------
@@ -503,3 +654,120 @@ class BundleMatcher(Matcher):
 
     def query_for(self, task: dict) -> str:
         return compose_query(task, self.manifest["query"])
+
+
+# --- Format 2 scoring (the runner's logic) ------------------------------------------
+
+def zscore(x: np.ndarray) -> np.ndarray:
+    """Within-list z-scores, as scripts/rerank_eval.py's `zscore`."""
+    x = np.asarray(x, dtype=np.float64)
+    return (x - x.mean()) / (x.std() + 1e-9)
+
+
+class OnnxCrossEncoder:
+    """(query, document) pairs -> one logit each: tokenizer with pair truncation, the
+    pairs of one task padded into one batch, the ONNX graph."""
+
+    def __init__(self, spec: dict, cache_dir: Optional[Path] = None):
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        cache_dir = cache_dir or (config.CACHE_DIR / "onnx")
+        self.tokenizer = Tokenizer.from_file(str(fetch(spec["tokenizer"], cache_dir)))
+        self.tokenizer.enable_truncation(spec["max_length"], strategy=spec["truncation"])
+        pad = spec["pad_token"]
+        self.tokenizer.enable_padding(pad_id=self.tokenizer.token_to_id(pad), pad_token=pad)
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 3
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        self.session = ort.InferenceSession(str(fetch(spec["model"], cache_dir)), opts,
+                                            providers=["CPUExecutionProvider"])
+        self.input_names = {i.name for i in self.session.get_inputs()}
+
+    def score(self, query: str, docs: Sequence[str]) -> np.ndarray:
+        encs = self.tokenizer.encode_batch([(query, d) for d in docs])
+        feeds = {"input_ids": np.array([e.ids for e in encs], dtype=np.int64),
+                 "attention_mask": np.array([e.attention_mask for e in encs], dtype=np.int64)}
+        if "token_type_ids" in self.input_names:
+            feeds["token_type_ids"] = np.array([e.type_ids for e in encs], dtype=np.int64)
+        return self.session.run(None, feeds)[0].reshape(-1).astype(np.float32)
+
+
+def views(task: dict, query_spec: dict) -> Tuple[str, Optional[str]]:
+    """Format 2's query views: the title, and "parent: title" when the task has a
+    nearest parent (None otherwise; the first stage then uses the title view twice)."""
+    title = compose_query(task, {**query_spec, "inputs": ["title"]})
+    if not task.get("parents"):
+        return title, None
+    return title, compose_query(task, {**query_spec, "inputs": ["title", "parents"]})
+
+
+class BlendBundleMatcher:
+    """Score with a format-2 bundle, exactly as the agenda's runner does.
+
+    `decide_task(task)` -> {"icon": name or None, "top": the k names in the shown order
+    (blended; the first stage's order when the gate stopped before the cross-encoder),
+    "signal": the gate's signal, "signals": every signal computed}."""
+
+    def __init__(self, bundle_dir: Path, encoder=None, cross_encoder=None):
+        bundle_dir = Path(bundle_dir)
+        m = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+        if m.get("format") != BLEND_FORMAT:
+            raise ValueError(f"{bundle_dir}: not a format-{BLEND_FORMAT} bundle")
+        self.manifest = m
+        self.names = (bundle_dir / m["icons"]).read_text(encoding="utf-8").split()
+        self.dense = np.load(bundle_dir / m["dense"]["matrix"]).astype(np.float32)
+        self.prior = np.load(bundle_dir / m["dense"]["prior"]).astype(np.float32)
+        rows = [json.loads(x) for x in
+                (bundle_dir / m["rerank"]["docs"]).read_text(encoding="utf-8").splitlines() if x]
+        if [r["name"] for r in rows] != self.names:
+            raise ValueError("docs.jsonl is not in names.txt order")
+        self.docs = [r["doc"] for r in rows]
+        self.encoder = encoder or OnnxEncoder({**ENCODER, **m["encoder"]})
+        self._ce = cross_encoder
+        self.ce_loads = 0
+
+    @property
+    def cross_encoder(self):
+        if self._ce is None:
+            self._ce = OnnxCrossEncoder(self.manifest["rerank"])
+            self.ce_loads += 1
+        return self._ce
+
+    def first_stage(self, title: str, parent: Optional[str]) -> np.ndarray:
+        prefix = self.manifest["encoder"]["query_prefix"]
+        qt = self.encoder.encode([title], prefix=prefix)[0]
+        st = self.dense @ qt + self.prior
+        if parent is None or parent == title:
+            return st
+        qp = self.encoder.encode([parent], prefix=prefix)[0]
+        return np.maximum(st, self.dense @ qp + self.prior)
+
+    def decide_task(self, task: dict) -> dict:
+        from .methods.base import standardized_confidence
+        title, parent = views(task, self.manifest["query"])
+        if not title:
+            return {"icon": None, "top": [], "signal": None, "signals": {}}
+        rr, gate = self.manifest["rerank"], self.manifest["gate"]
+        f = self.first_stage(title, parent)
+        top = np.argsort(-f)[: rr["k"]]
+        sig = {"first_z": standardized_confidence(f)}
+        if gate["signal"] == "first_z" and sig["first_z"] < gate["threshold"]:
+            return {"icon": None, "top": [self.names[i] for i in top], "signal": sig["first_z"],
+                    "signals": sig}
+        query = parent if (parent is not None and rr["query_view"] == "parent") else title
+        ce = self.cross_encoder.score(query, [self.docs[i] for i in top])
+        w = rr["weight"]
+        s = w * zscore(ce) + (1 - w) * zscore(f[top])
+        order = np.argsort(-s, kind="stable")
+        sig.update({"blend_z": float(s[order[0]]), "ce_top": float(ce.max())})
+        shown = sig[gate["signal"]] >= gate["threshold"]
+        names = [self.names[top[i]] for i in order]
+        return {"icon": names[0] if shown else None, "top": names, "signal": sig[gate["signal"]],
+                "signals": sig, "ce": [float(ce[i]) for i in order]}
+
+
+def load_bundle(bundle_dir: Path, **kw):
+    """The matcher for a bundle of either format."""
+    m = json.loads((Path(bundle_dir) / "manifest.json").read_text(encoding="utf-8"))
+    return BlendBundleMatcher(bundle_dir, **kw) if m.get("format") == BLEND_FORMAT else BundleMatcher(bundle_dir, **kw)
