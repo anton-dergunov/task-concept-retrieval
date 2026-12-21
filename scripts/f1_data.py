@@ -35,6 +35,8 @@ text), unpacking to f1_data[_smoke]/ with
   i1_embed.py     glyph-image encoder for method I1 (tcr/methods/image.py)
   kaggle_session.py  the notebook's helpers (setup, restore, run, finish; docs/f1-kaggle-run.md)
   glyphs/<name>.png  each icon's glyph, 256 px, black on white (public)
+  i1/<model>.npz  those glyphs' SigLIP 2 vectors (i1_embed.py's output, from .cache/tcr/i1/;
+                  public): train_rerank.py's glyph arms read them instead of an image tower
 No eval-set task or label is in it (asserted in tcr.finetune.build).
 """
 
@@ -236,6 +238,11 @@ def pack(out: Path) -> Path:
     queries.jsonl stays byte-identical, so teacher scores keyed by its hash stay valid."""
     for script in ("train_f1.py", "train_rerank.py", "i1_embed.py", "kaggle_session.py"):
         shutil.copy(ROOT / "scripts" / script, out / script)
+    from tcr.methods.image import I1_DIR
+    for short in ("siglip2-base", "siglip2-so400m"):   # glyph vectors for train_rerank.py's glyph arms
+        if (I1_DIR / f"{short}.npz").exists():
+            (out / "i1").mkdir(exist_ok=True)
+            shutil.copy(I1_DIR / f"{short}.npz", out / "i1" / f"{short}.npz")
     tar = finetune.OUT_DIR / f"{out.name}.tar.gz"
     with tarfile.open(tar, "w:gz") as t:
         t.add(out, arcname=out.name)

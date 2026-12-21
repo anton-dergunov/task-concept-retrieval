@@ -305,3 +305,91 @@ def test_the_loop_switches_to_fp32_when_fp16_keeps_failing(tmp_path):
              lambda: {"all": {"ndcg5": 0.1, "hit1": 0.1}},
              lambda path, st, m: path.mkdir(parents=True, exist_ok=True), [p], opt, "cpu", scorer=sc)
     assert sc.amp is False and sc.retries == 21
+
+
+# --- session I: glyphs ------------------------------------------------------------------------
+
+def test_derangement_moves_every_icon_and_is_fixed():
+    for n in (2, 7, 2862):
+        p = tr.derangement(n, seed=0)
+        assert sorted(p.tolist()) == list(range(n))
+        assert (p != range(n)).all()
+    assert (tr.derangement(50, 0) == tr.derangement(50, 0)).all()
+    assert (tr.derangement(50, 0) != tr.derangement(50, 1)).any()
+
+
+def test_align_rows_follows_names_and_fills_missing_with_zeros():
+    import numpy as np
+    m = np.arange(6, dtype=np.float32).reshape(3, 2)
+    out, miss = tr.align_rows(["a", "b", "c"], m, ["c", "x", "a"])
+    assert miss == 1
+    assert out.tolist() == [[4, 5], [0, 0], [0, 1]]
+
+
+_MINI_ID = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+
+
+def _tiny_ce_scorer(k=3, glyph_dim=8):
+    """A PairScorer with picture tokens on a tiny random XLM-R (mMiniLM's tokenizer, from
+    the local HF cache; skipped without it)."""
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer, XLMRobertaConfig
+    try:
+        tok = AutoTokenizer.from_pretrained(_MINI_ID, local_files_only=True)
+    except OSError:
+        pytest.skip("mMiniLM's tokenizer is not in the local HF cache")
+    cfg = XLMRobertaConfig(vocab_size=len(tok), hidden_size=16, num_hidden_layers=1, num_attention_heads=2,
+                           intermediate_size=32, max_position_embeddings=300, num_labels=1,
+                           pad_token_id=tok.pad_token_id)
+    torch.manual_seed(0)
+    sc = tr.PairScorer.__new__(tr.PairScorer)
+    sc.kind, sc.device, sc.amp, sc.tok = "ce", "cpu", False, tok
+    sc.a = Namespace(max_len=64, glyph_lr=1e-3, glyph_shuffle=False)
+    sc.model = AutoModelForSequenceClassification.from_config(cfg).eval()
+    sc.docs = ["Shows: a phone. Means: call.", "Shows: a cart. Means: shop."]
+    sc.G = torch.randn(2, glyph_dim)
+    d = cfg.hidden_size
+    sc.proj = torch.nn.Sequential(torch.nn.Linear(glyph_dim, d), torch.nn.GELU(), torch.nn.Linear(d, k * d))
+    torch.nn.init.zeros_(sc.proj[2].weight)
+    torch.nn.init.zeros_(sc.proj[2].bias)
+    sc.k, sc.d, sc.names = k, d, ["phone", "cart"]
+    sc.mask_id, sc.ph = tok.mask_token_id, tok.mask_token * k + " "
+    sc.retries, sc.recent = 0, __import__("collections").deque(maxlen=200)
+    return sc
+
+
+def test_untrained_picture_tokens_equal_the_plain_ce_reading_mask_tokens():
+    sc = _tiny_ce_scorer()
+    texts, icons = ["call mom", "buy milk"], [0, 1]
+    with torch.no_grad():
+        s = sc(texts, icons)
+        enc = sc.tok(texts, [sc.ph + sc.docs[i] for i in icons], padding=True, return_tensors="pt")
+        ref = sc.model(**enc).logits.squeeze(-1)
+    assert torch.allclose(s, ref, atol=1e-5)
+
+
+def test_picture_tokens_carry_the_glyph_and_get_a_gradient():
+    sc = _tiny_ce_scorer()
+    s = sc(["call mom <mask>"], [0])          # a mask in the task text is not a picture token
+    s.sum().backward()
+    assert sc.proj[2].weight.grad.abs().sum() > 0
+    sc.docs = [sc.docs[0], sc.docs[0]]         # two icons alike but for their glyphs
+    with torch.no_grad():
+        sc.proj[2].weight.normal_()
+        a, b = sc(["call mom", "call mom"], [0, 1])
+        sc.G[1] = sc.G[0]
+        a2, b2 = sc(["call mom", "call mom"], [0, 1])
+    assert not torch.isclose(a, b) and torch.isclose(a2, b2, atol=1e-6)
+
+
+def test_glyph_scorer_scores_each_pair_as_its_texts_cosine():
+    sc = tr.GlyphScorer.__new__(tr.GlyphScorer)
+    sc.device, sc.amp, sc.tail = "cpu", False, None
+    sc.G = torch.nn.functional.normalize(torch.randn(5, 4), dim=-1)
+    vec = {"a": torch.randn(4), "b": torch.randn(4)}
+    sc.encode_text = lambda texts, amp: torch.nn.functional.normalize(torch.stack([vec[t] for t in texts]), dim=-1)
+    sc.logit_scale = torch.nn.Parameter(torch.tensor(2.0))
+    sc.retries, sc.recent = 0, __import__("collections").deque(maxlen=200)
+    s = sc(["a", "b", "a"], [0, 3, 4])
+    for j, (t, i) in enumerate([("a", 0), ("b", 3), ("a", 4)]):
+        want = torch.exp(torch.tensor(2.0)) * torch.dot(torch.nn.functional.normalize(vec[t], dim=0), sc.G[i])
+        assert torch.isclose(s[j], want, atol=1e-5)

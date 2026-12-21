@@ -6,6 +6,7 @@
     python scripts/rerank_eval.py check --model RR0@bge [--n 30]       # MPS scores = CPU scores?
     python scripts/rerank_eval.py score --model RR@bge [--cands first|vlm] [--device mps]
     python scripts/rerank_eval.py sweep [--model RR@bge]               # blend weight, chosen on held-out halves
+    python scripts/rerank_eval.py sweep3 [--model GLY@sb] [--with RR@mini-soft]   # does it add to the deployed blend?
     python scripts/rerank_eval.py latency --model RR@bge [--n 30] [--device cpu]
     python scripts/rerank_eval.py report                               # results/rerank/<date>.md
     python scripts/rerank_eval.py deploy --model RR@mini-soft [--weight W] [--signal S]   # the agenda's blend + gate
@@ -13,6 +14,7 @@
 Models (--model):
   RR@<x>, SET@<x>, PW@<x>   a trained run, imported to .cache/models/<RR-x> by f1_data.py import
   RR0@mini, RR0@bge, RR0@qwen   the untrained base models (zero-shot)
+  GLY@<x>, GLY0@sb, GLY0@so  session I: SigLIP 2 text vs the glyph image, trained / zero-shot
   ID                        the first stage itself (a check: must equal its stored ranking)
 Candidates (--cands):
   first   the first stage's top 20 by max(title view, parent view), as silver's pfuse-max;
@@ -67,7 +69,12 @@ K = 20
 EXTRA = ("g1", "g2", "g3", "g4", "g5", "g6")
 ZERO_SHOT = {"RR0@mini": ("ce", "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"),
              "RR0@bge": ("ce", "BAAI/bge-reranker-v2-m3"),
-             "RR0@qwen": ("qwen", "Qwen/Qwen3-Reranker-0.6B")}
+             "RR0@qwen": ("qwen", "Qwen/Qwen3-Reranker-0.6B"),
+             # session I: zero-shot SigLIP 2, task text vs the glyph image (method I1's towers;
+             # glyph vectors from scripts/i1_embed.py in .cache/tcr/i1/)
+             "GLY0@sb": ("glyph", "google/siglip2-base-patch16-256"),
+             "GLY0@so": ("glyph", "google/siglip2-so400m-patch16-256")}
+PAIR_KINDS = ("ce", "qwen", "glyph")      # scored per (task, icon): the sweeps blend these
 
 
 def _train_rerank():
@@ -164,6 +171,11 @@ def model_info(name: str) -> dict:
         return {"kind": "id", "first": FIRST}
     if name in ZERO_SHOT:
         kind, base = ZERO_SHOT[name]
+        if kind == "glyph":
+            from tcr.methods.image import I1_DIR
+            short = _train_rerank().GLYPH_SHORT[base]
+            return {"kind": kind, "base_model": base, "path": None, "max_len": 64, "first": None,
+                    "glyph_vectors": str(I1_DIR / f"{short}.npz")}
         return {"kind": kind, "base_model": base, "path": None, "lora": 16 if kind == "qwen" else 0,
                 "max_len": 256, "max_doc_len": 192, "first": None}
     path = MODELS_DIR / name.replace("@", "-")
@@ -191,14 +203,24 @@ class Reranker:
         self.idx = {n: i for i, n in enumerate(self.names)}
         docs = [icon_doc(ic) for ic in icons]
         i = self.info
+        if i["kind"] == "glyph":       # SigLIP: the run's text tower and glyph vectors (no image tower)
+            a = Namespace(model=i["base_model"], init=str(i["path"]) if i["path"] else None,
+                          max_len=i.get("max_len") or 64, glyph_vectors=i.get("glyph_vectors", ""),
+                          vision_layers=0)
+            self.scorer = tr.GlyphScorer(a, self.names, device, train=False)
+            self.scorer.text.eval()
+            self.torch = torch
+            return
         if i["kind"] == "qwen":
             a = Namespace(kind="qwen", model=i["base_model"], init=str(i["path"]) if i["path"] else None,
                           lora=i["lora"] if i["path"] else 0, checkpointing=False,
                           max_len=i["max_len"], max_doc_len=i["max_doc_len"])
         else:
             a = Namespace(kind="ce", model=str(i["path"]) if i["path"] else i["base_model"], init=None, lora=0,
-                          checkpointing=False, max_len=i["max_len"], max_doc_len=i["max_doc_len"])
-        self.scorer = tr.PairScorer(a, docs, device, train=False)
+                          checkpointing=False, max_len=i["max_len"], max_doc_len=i["max_doc_len"],
+                          glyph_tokens=i.get("glyph_tokens") or 0, glyph_model=i.get("glyph_model"),
+                          glyph_vectors="", glyph_shuffle=False, seed=0)
+        self.scorer = tr.PairScorer(a, docs, device, train=False, names=self.names)
         self.scorer.model.eval()
         self.torch = torch
 
@@ -380,11 +402,11 @@ def cmd_sweep(a) -> None:
     rows, _ = load_first(FIRST)
     tasks, golds = dev_tasks()
     models = [a.model] if a.model else sorted(
-        p.stem.replace("-", "@", 1) for p in CACHE.glob("RR*.jsonl"))
+        p.stem.replace("-", "@", 1) for p in CACHE.glob("*.jsonl") if p.stem.startswith(("RR", "GLY")))
     folder = stored(f"{FIRST}.v2+pfuse-max").parent
     for model in models:
         info = model_info(model)
-        if info["kind"] not in ("ce", "qwen"):
+        if info["kind"] not in PAIR_KINDS:
             continue
         cache = load_cache(model)
         lists = [r for r in rows if all(c in cache.get(r["task_id"], {}) for c in r["top"])]
@@ -427,6 +449,84 @@ def cmd_sweep(a) -> None:
         with open(OUT / "sweep.jsonl", "a", encoding="utf-8") as fs:
             fs.write(json.dumps({"label": label, "n": g["n"], "chosen": chosen, "best": best,
                                  "ndcg5": round(g["ndcg5"], 4), "hit1": round(g["hit1"], 4), "vs_first": p,
+                                 "date": date.today().isoformat()}) + "\n")
+
+
+GRID3 = [round(float(w), 2) for w in np.arange(0.0, 0.751, 0.05)]
+
+
+def cmd_sweep3(a) -> None:
+    """Does a model add to the deployed blend? Three-way: w2 × its z-scores + w1 × the
+    partner's (--with, default RR@mini-soft) + (1 - w1 - w2) × the first stage's, within the
+    list. Both weights are chosen on one half of dev and scored on the other, as in `sweep`,
+    and so is the partner's own two-way blend (w2 = 0) on the same tasks, which it is
+    compared with: the held-out gain of adding the model. Stored as
+    <model>.v2+pfuse-max+<partner>~bcv3. Uses the pair caches only."""
+    from grade_unjudged import stored
+    rows, _ = load_first(FIRST)
+    tasks, golds = dev_tasks()
+    partner = a.with_model
+    cp, ip = load_cache(partner), model_info(partner)
+    models = [a.model] if a.model else sorted(
+        p.stem.replace("-", "@", 1) for p in CACHE.glob("*.jsonl")
+        if p.stem.startswith(("RR", "GLY")) and p.stem.replace("-", "@", 1) != partner)
+    folder = stored(f"{FIRST}.v2+pfuse-max").parent
+    pairs = [(w1, w2) for w1 in GRID3 for w2 in GRID3 if w1 + w2 <= 0.9]
+    key = lambda r: f"{r['dataset']}/{r['task_id']}"  # noqa: E731
+    for model in models:
+        info = model_info(model)
+        if info["kind"] not in PAIR_KINDS:
+            continue
+        cm = load_cache(model)
+        lists = [r for r in rows if all(c in cm.get(r["task_id"], {}) and c in cp.get(r["task_id"], {})
+                                        for c in r["top"])]
+        if not lists:
+            print(f"{model}: nothing cached with {partner}", file=sys.stderr)
+            continue
+        t0 = time.time()
+        Z = {}
+        for r in lists:
+            f = np.array(r["fused"], float)
+            zm = zscore(final_scores(info, np.array([cm[r["task_id"]][c] for c in r["top"]]), f))
+            zp = zscore(final_scores(ip, np.array([cp[r["task_id"]][c] for c in r["top"]]), f))
+            Z[key(r)] = (zscore(f), zp, zm, r)
+        per = {}
+        for w1, w2 in pairs:
+            d = {}
+            for k, (zf, zp, zm, r) in Z.items():
+                order = np.argsort(-((1 - w1 - w2) * zf + w1 * zp + w2 * zm), kind="stable")
+                d[k] = silver.task_metrics(golds[r["dataset"]][r["task_id"]], [r["top"][i] for i in order])
+            per[(w1, w2)] = d
+        mean = lambda pt, ks: np.mean([pt[k]["ndcg5"] for k in ks])  # noqa: E731
+        halves = [[k for k in Z if half_of(Z[k][3]["task_id"]) == h] for h in (0, 1)]
+
+        def held_out(cands):
+            ch = [max(cands, key=lambda w: mean(per[w], halves[1 - h])) for h in (0, 1)]
+            return ch, {k: per[ch[h]][k] for h in (0, 1) for k in halves[h]}
+
+        ch3, cv3 = held_out(pairs)
+        ch2, cv2 = held_out([w for w in pairs if w[1] == 0])
+        out = []
+        for k, (zf, zp, zm, r) in Z.items():
+            w1, w2 = ch3[half_of(r["task_id"])]
+            order = np.argsort(-((1 - w1 - w2) * zf + w1 * zp + w2 * zm), kind="stable")
+            out.append({"task_id": r["task_id"], "dataset": r["dataset"], "top": [r["top"][i] for i in order[:10]],
+                        "scores": [], "signal": 0.0, "w": [w1, w2]})
+        suffix = f"~sub{len(lists)}" if len(lists) < len(rows) else ""
+        label = f"{label_of(model, 'first')}+{partner}~bcv3{suffix}"
+        write_jsonl(folder / f"{label}.jsonl", out)
+        g3, g2 = silver.aggregate(cv3), silver.aggregate(cv2)
+        p32, p3f = silver.paired(cv3, cv2), silver.paired(cv3, per[(0.0, 0.0)])
+        print(f"{label}: weights (partner, model) chosen per half {ch3}; held-out nDCG@5 {g3['ndcg5']:.4f} "
+              f"hit@1 {g3['hit1']:.4f}; vs {partner}'s own blend ({ch2}, {g2['ndcg5']:.4f}): "
+              f"Δ {p32['d_ndcg5']:+.4f} [{p32['d_ndcg5_ci'][0]:+.4f}, {p32['d_ndcg5_ci'][1]:+.4f}], hit@1 "
+              f"{p32['hit1_only_a']} / {p32['hit1_only_b']}; vs the first stage Δ {p3f['d_ndcg5']:+.4f}; "
+              f"{g3['n']} tasks, {time.time() - t0:.0f} s", file=sys.stderr)
+        OUT.mkdir(parents=True, exist_ok=True)
+        with open(OUT / "sweep.jsonl", "a", encoding="utf-8") as fs:
+            fs.write(json.dumps({"label": label, "n": g3["n"], "chosen": ch3, "partner_chosen": ch2,
+                                 "ndcg5": round(g3["ndcg5"], 4), "hit1": round(g3["hit1"], 4),
+                                 "partner_ndcg5": round(g2["ndcg5"], 4), "vs_partner": p32, "vs_first": p3f,
                                  "date": date.today().isoformat()}) + "\n")
 
 
@@ -627,7 +727,7 @@ def cmd_report(a) -> None:
     tasks, golds = dev_tasks()
     folder = stored(f"{FIRST}.v2+pfuse-max").parent
     labels = sorted(p.stem for p in folder.glob("*.jsonl")
-                    if p.stem.startswith(("RR", "SET@", "PW@", "ID.")))
+                    if p.stem.startswith(("RR", "GLY", "SET@", "PW@", "ID.")))
 
     def per_task(label: str) -> dict:
         p = folder / f"{label}.jsonl"
@@ -691,9 +791,11 @@ def cmd_report(a) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["first", "check", "score", "sweep", "latency", "report", "deploy"])
+    ap.add_argument("cmd", choices=["first", "check", "score", "sweep", "sweep3", "latency", "report", "deploy"])
     ap.add_argument("--first", default=FIRST, help="first stage for `first` and the cross-encoders")
-    ap.add_argument("--model", help="RR@x, SET@x, PW@x, RR0@mini|bge|qwen, or ID")
+    ap.add_argument("--model", help="RR@x, GLY@x, SET@x, PW@x, RR0@mini|bge|qwen, GLY0@sb|so, or ID")
+    ap.add_argument("--with", dest="with_model", default="RR@mini-soft",
+                    help="sweep3: the reranker already in the blend (default the deployed one)")
     ap.add_argument("--cands", default="first", choices=["first", "vlm"])
     ap.add_argument("--device", default=None, help="score: mps (default), latency: cpu (default)")
     ap.add_argument("--threads", type=int, default=4)
@@ -711,7 +813,7 @@ def main() -> None:
         a.device = "cpu" if a.cmd == "latency" else "mps"
     if a.cmd in ("check", "score", "latency", "deploy") and not a.model:
         ap.error(f"{a.cmd} needs --model")
-    {"first": cmd_first, "check": cmd_check, "score": cmd_score, "sweep": cmd_sweep,
+    {"first": cmd_first, "check": cmd_check, "score": cmd_score, "sweep": cmd_sweep, "sweep3": cmd_sweep3,
      "latency": cmd_latency, "report": cmd_report, "deploy": cmd_deploy}[a.cmd](a)
 
 

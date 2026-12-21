@@ -71,7 +71,7 @@ RUNS = WORK / "runs"
 DATA_DIR = Path(__file__).resolve().parent
 TRAIN = DATA_DIR / "train_f1.py"
 RERANK = DATA_DIR / "train_rerank.py"
-RERANK_PRESETS = ("RR@", "SET@", "PW@")
+RERANK_PRESETS = ("RR@", "SET@", "PW@", "GLY@")
 MODELS = TMP / "models"                              # first-stage checkpoints (get_model)
 SECRET = "GCS_KEY"
 ARCHIVE = "f1_runs.tar.zst"
@@ -323,7 +323,7 @@ def _queue_minutes(entries: list) -> float:
 
 
 def _script(entry: str) -> Path:
-    """train_rerank.py for an entry whose --run names are all RR@ / SET@ / PW@ presets,
+    """train_rerank.py for an entry whose --run names are all RR@ / SET@ / PW@ / GLY@ presets,
     train_f1.py otherwise; one entry never mixes the two."""
     args = entry.split()
     names = args[args.index("--run") + 1].split(",") if "--run" in args else []

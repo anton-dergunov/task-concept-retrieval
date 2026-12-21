@@ -17,6 +17,10 @@ A reranker reorders the first stage's top K icons for a task. Four kinds:
   set   set-wise: a small transformer over frozen first-stage vectors, one token for the
         query and one per candidate, so the candidates attend to each other (they compete).
   pw    the same per-candidate features through an MLP, no attention: what competition adds.
+  glyph a CLIP-style scorer (session I): SigLIP 2's text tower reads the task, its image
+        tower the icon's glyph (precomputed vectors, or a trained tail of the tower), score =
+        temperature × cosine. The only kind that sees the glyph, not the icon's description.
+        A cross-encoder can also see it, as picture tokens (--glyph-tokens; PairScorer).
 
 Training lists (one per training row; no new labels):
   - VLM rows: a row whose task has a VLM list (vlm.jsonl: the big model's top 20, every
@@ -101,6 +105,8 @@ _MINI = {"kind": "ce", "model": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1", "l
          "epochs": 2, "lists": 16, "judge_per_epoch": 16000}
 _LARGE_FIRST = "F1-all-large-para-all3k-vkd2"
 _SMALL_FIRST = "F1-all-kd-final-vkd2"
+_GLY = {"kind": "glyph", "model": "google/siglip2-base-patch16-256", "lr": 2e-5, "epochs": 5,
+        "lists": 32, "group": 0, "unknown": "soft", "bce_weight": 0.0, "max_len": 64}
 _SET = {"kind": "set", "first": _LARGE_FIRST, "lr": 1e-3, "epochs": 30, "lists": 128,
         "judge_per_epoch": 0, "evals_per_epoch": 1, "patience": 5}
 PRESETS = {
@@ -137,13 +143,31 @@ PRESETS = {
     # val rows, and dev on the Mac, by the full small model, as at test time.
     "SET@small-oof": {**_SET, "first": _SMALL_FIRST,
                       "oof": "F1@all-kd-final-vkd2-oofA,F1@all-kd-final-vkd2-oofB"},
+    # session I (reranker-plan.md §12): a second stage that sees the glyph. GLY: SigLIP 2's
+    # text tower against its image tower's glyph vectors, taught on the same lists (full
+    # lists: one text pass per list scores all of them); -img also trains the last 4 vision
+    # blocks; -vlm only the VLM's lists (graded looking at the glyphs; the judge read text)
+    "GLY@sb": dict(_GLY),
+    "GLY@sb-img": {**_GLY, "vision_layers": 4, "epochs": 2, "lists": 8},   # 8 lists: ~180 glyphs/step on a T4
+    "GLY@sb-vlm": {**_GLY, "judge_per_epoch": 0, "epochs": 8},
+    "GLY@so": {**_GLY, "model": "google/siglip2-so400m-patch16-256", "lr": 1e-5},
+    # mini-soft's exact recipe plus the glyph as 4 picture tokens (SigLIP 2 base vector -> MLP
+    # -> 4 input embeddings at the start of the icon document); -glyshuf gives each icon
+    # another icon's glyph: the control for "4 more tokens and a projector"
+    "RR@mini-soft-gly": {**_MINI, "unknown": "soft", "glyph_tokens": 4},
+    "RR@mini-soft-glyshuf": {**_MINI, "unknown": "soft", "glyph_tokens": 4, "glyph_shuffle": True},
 }
 DEFAULTS = {"kind": "ce", "model": None, "first": _LARGE_FIRST, "lr": 3e-5, "epochs": 1, "lists": 4,
             "judge_per_epoch": 16000, "group": 8, "unknown": "mask", "soft_weight": 0.3, "soft_tau": 1.0,
             "bce_weight": 0.2, "checkpointing": False, "lora": 0, "feats": True,
             "evals_per_epoch": 4, "patience": 4, "vlm_sets": "train,cand,cand2,cand2f",
             "max_len": 256, "max_doc_len": 192, "val_n": 1000, "hidden": 256, "layers": 2,
-            "residual": False, "beta_lr": 1e-2, "oof": ""}
+            "residual": False, "beta_lr": 1e-2, "oof": "",
+            # session I: glyphs. glyph_model: the image tower of the CE's picture tokens;
+            # glyph_vectors: an npz of glyph vectors to use instead of encoding the PNGs
+            "glyph_tokens": 0, "glyph_shuffle": False, "glyph_lr": 1e-3,
+            "glyph_model": "google/siglip2-base-patch16-256", "glyph_vectors": "",
+            "vision_layers": 0, "vision_lr": 1e-5, "scale_lr": 1e-3}
 
 
 def log(msg: str) -> None:
@@ -239,6 +263,7 @@ class Lists:
         self.manifest = json.loads((root / "manifest.json").read_text())
         self.icons = read_jsonl(root / "icons.jsonl")
         self.docs = [r["doc"] for r in self.icons]
+        self.names = [r["name"] for r in self.icons]
         sets = set(a.vlm_sets.split(","))
         self.vlm = {r["task_id"]: r for r in read_jsonl(root / "vlm.jsonl") if r["set"] in sets}
         tp = root / "teacher" / f"{TEACHER}.npz"
@@ -393,13 +418,283 @@ def summarize(per: list) -> dict:
             "hit1": round(float(np.mean([x[1] for x in per])), 4) if per else None}
 
 
+# --- glyphs (session I) ----------------------------------------------------------------------
+
+GLYPH_SHORT = {"google/siglip2-base-patch16-256": "siglip2-base",       # as scripts/i1_embed.py
+               "google/siglip2-so400m-patch16-256": "siglip2-so400m"}
+
+
+def _out(o):
+    """A model output: a tensor (transformers 5's get_*_features) or an object with a pooler."""
+    return o if isinstance(o, torch.Tensor) else o.pooler_output
+
+
+def align_rows(names_from, matrix, names: list) -> tuple:
+    """matrix's rows (one per names_from) in the order of `names`; a name it lacks gets zeros.
+    Returns (matrix, number missing)."""
+    at = {str(n): j for j, n in enumerate(names_from)}
+    out = np.zeros((len(names), matrix.shape[1]), np.float32)
+    miss = 0
+    for i, n in enumerate(names):
+        j = at.get(n)
+        if j is None:
+            miss += 1
+        else:
+            out[i] = matrix[j]
+    return out, miss
+
+
+def glyph_images(root: Path, names: list) -> list:
+    from PIL import Image
+    return [Image.open(root / "glyphs" / f"{n}.png").convert("RGB") for n in names]
+
+
+def glyph_vectors(hf_id: str, names: list, device: str, root: Path = None, out=None, given: str = "") -> np.ndarray:
+    """Each icon's glyph vector from a SigLIP image tower (L2-normalized, float32, in `names`
+    order). Taken from `given` (an npz: names, matrix), else the tarball's i1/<model>.npz
+    (scripts/i1_embed.py's output, the same encoding), else <out>/vectors/glyph-<model>.npz,
+    else encoded from root/glyphs/*.png and cached there."""
+    short = GLYPH_SHORT.get(hf_id, hashlib.sha1(hf_id.encode()).hexdigest()[:8])
+    cached = Path(out) / "vectors" / f"glyph-{short}.npz" if out else None
+    paths = [Path(given)] if given else [root / "i1" / f"{short}.npz" if root else None, cached]
+    for p in paths:
+        if p is not None and p.exists():
+            z = np.load(p)
+            m, miss = align_rows(z["names"], z["matrix"].astype(np.float32), names)
+            log(f"glyph vectors {p} ({m.shape[1]}-d){f'; {miss} icons without one' if miss else ''}")
+            return m
+    if root is None:
+        raise SystemExit(f"no glyph vectors for {hf_id}: give --glyph-vectors or the data dir")
+    from transformers import AutoModel, AutoProcessor
+    proc = AutoProcessor.from_pretrained(hf_id)
+    model = AutoModel.from_pretrained(hf_id).to(device).eval()
+    t0, vs = time.time(), []
+    with torch.inference_mode():
+        for s0 in range(0, len(names), 64):
+            x = proc(images=glyph_images(root, names[s0:s0 + 64]), return_tensors="pt").to(device)
+            vs.append(F.normalize(_out(model.get_image_features(**x)).float(), dim=-1).cpu())
+    m = torch.cat(vs).numpy()
+    if cached is not None:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(cached, names=np.array(names), matrix=m, model=hf_id)
+    log(f"glyph vectors: {len(names)} glyphs encoded with {hf_id} in {time.time() - t0:.0f} s")
+    del model
+    return m
+
+
+def derangement(n: int, seed: int = 0) -> np.ndarray:
+    """A fixed permutation with no fixed point: icon i gets the glyph of perm[i] != i (each
+    icon one step along a random cycle through all of them)."""
+    order = np.random.default_rng(seed).permutation(n)
+    perm = np.empty(n, np.int64)
+    perm[order] = np.roll(order, -1)
+    return perm
+
+
+def siglip_text(hf_id: str):
+    """SigLIP's text tower alone (the image weights are not loaded): the module whose output
+    has the pooled text feature. Its state-dict keys are the same under transformers 4 and 5."""
+    import transformers
+    from transformers import AutoConfig
+    cfg = AutoConfig.from_pretrained(hf_id)
+    cls = getattr(transformers, "Siglip2TextModel" if cfg.model_type == "siglip2" else "SiglipTextModel")
+    m = cls.from_pretrained(hf_id)
+    return getattr(m, "text_model", m)
+
+
+class GlyphTail(nn.Module):
+    """The last n blocks of a SigLIP vision tower, its final norm and pooling head, run over
+    cached inputs to those blocks: only they train (GLY@sb-img), and the frozen first blocks
+    are computed once per glyph instead of every step."""
+
+    def __init__(self, vision, n: int):
+        super().__init__()
+        self.layers = nn.ModuleList(list(vision.encoder.layers)[-n:])
+        self.post, self.head = vision.post_layernorm, vision.head
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            o = layer(h, None)
+            h = o[0] if isinstance(o, tuple) else o      # a tuple in transformers 4, a tensor in 5
+        return self.head(self.post(h))
+
+
+class GlyphScorer:
+    """kind glyph: score(task, icon) = exp(t) · cos(SigLIP text(task), SigLIP image(glyph)).
+    The text tower trains (its 256k-token embedding table frozen, as everywhere); the glyph
+    vectors are fixed (vision_layers 0) or come from a trained tail of the vision tower. The
+    temperature t starts at SigLIP's own and is learnt. Same interface as PairScorer, so
+    train_pairs and the fp16 fallback serve both. A text is encoded once however many of its
+    pairs are scored. Text as SigLIP was trained: padded to 64 tokens, no attention mask."""
+
+    def __init__(self, a, names: list, device: str, train: bool = True, root: Path = None, out=None):
+        from transformers import AutoModel, AutoTokenizer
+        self.kind, self.device, self.a, self.names = "glyph", device, a, names
+        self.amp = device == "cuda"
+        self.amp_ctx = lambda: torch.autocast("cuda", dtype=torch.float16)
+        self.retries, self.recent = 0, collections.deque(maxlen=200)
+        self.max_len = a.max_len or 64
+        self.lower = getattr(a, "lower", True)
+        run = Path(a.init) if a.init else None
+        # a trained run's own tokenizer: the same tokens whatever transformers version reads it
+        self.tok = AutoTokenizer.from_pretrained(run if run and (run / "tokenizer_config.json").exists() else a.model)
+        self.tail, self.hcache = None, None
+        if train and not run:
+            full = AutoModel.from_pretrained(a.model)
+            scale0 = float(full.logit_scale.detach())
+            self.text = full.text_model
+            if a.vision_layers:
+                self._build_tail(full.vision_model, a.vision_layers, root)
+            del full                                   # the rest of the vision tower is not needed
+        else:
+            self.text = siglip_text(a.model)
+            scale0 = 0.0
+        if run:                                        # a trained run: the text delta, its glyph vectors
+            delta = torch.load(run / "text_delta.pt", map_location="cpu")
+            bad = self.text.load_state_dict(delta, strict=False).unexpected_keys
+            if bad:
+                raise SystemExit(f"{run}: text_delta.pt has keys the text tower lacks: {bad[:3]}")
+            scale0 = json.loads((run / "glyph.json").read_text())["logit_scale"]
+        self.text.to(device)
+        emb = self.text.embeddings.token_embedding.weight
+        emb.requires_grad_(False)
+        self.logit_scale = nn.Parameter(torch.tensor(scale0, device=device))
+        if self.tail is None:
+            G = glyph_vectors(a.model, names, device, root, out, str(run / "glyph_vectors.npz") if run else a.glyph_vectors)
+            self.G = torch.tensor(G, device=device)
+        self.model = self.text                         # what train/eval mode applies to
+
+    def _build_tail(self, vision, n: int, root: Path) -> None:
+        """The inputs to the last n blocks for every glyph, computed once (fp16, on the device)."""
+        from transformers import AutoProcessor
+        proc = AutoProcessor.from_pretrained(self.a.model)
+        vision = vision.to(self.device).eval()
+        L = len(vision.encoder.layers)
+        hs, ref = [], []
+        t0 = time.time()
+        bs = 64 if self.device == "cuda" else 16       # every layer's states are kept: ~3 GB at 64 on CPU
+        with torch.inference_mode():
+            for s0 in range(0, len(self.names), bs):
+                x = proc(images=glyph_images(root, self.names[s0:s0 + bs]), return_tensors="pt").to(self.device)
+                o = vision(pixel_values=x["pixel_values"], output_hidden_states=True)
+                hs.append(o.hidden_states[L - n].half())
+                if s0 == 0:
+                    ref = F.normalize(o.pooler_output.float(), dim=-1)
+        self.hcache = torch.cat(hs)
+        for p in vision.parameters():
+            p.requires_grad_(False)
+        self.tail = GlyphTail(vision, n).to(self.device)
+        for p in self.tail.parameters():
+            p.requires_grad_(True)
+        with torch.inference_mode():                   # the tail over the cache = the whole tower
+            v = F.normalize(self.tail(self.hcache[:len(ref)].float()).float(), dim=-1)
+        log(f"glyph tail: last {n} of {L} vision blocks, {self.hcache.shape[0]} glyphs cached "
+            f"({self.hcache.numel() * 2 / 2**30:.2f} GB) in {time.time() - t0:.0f} s; "
+            f"tail vs whole tower: max |Δcos| {float((v - ref).abs().max()):.4f}")
+
+    def params(self) -> list:
+        ps = [p for p in self.text.parameters() if p.requires_grad] + [self.logit_scale]
+        return ps + (list(self.tail.parameters()) if self.tail is not None else [])
+
+    def param_groups(self) -> list:
+        g = [{"params": [p for p in self.text.parameters() if p.requires_grad]},
+             {"params": [self.logit_scale], "lr": self.a.scale_lr, "weight_decay": 0.0}]
+        if self.tail is not None:
+            g.append({"params": list(self.tail.parameters()), "lr": self.a.vision_lr})
+        return g
+
+    def encode_text(self, texts: list, amp: bool) -> torch.Tensor:
+        if self.lower:                                 # SigLIP 2 was trained on lowercased text
+            texts = [t.lower() for t in texts]
+        enc = self.tok(texts, padding="max_length", max_length=self.max_len, truncation=True,
+                       return_tensors="pt").to(self.device)
+        enc.pop("attention_mask", None)
+        ctx = self.amp_ctx() if amp else contextlib.nullcontext()
+        with ctx:
+            v = _out(self.text(**enc))
+        return F.normalize(v.float(), dim=-1)
+
+    def glyphs(self, icons, amp: bool) -> torch.Tensor:
+        """Glyph vectors for these icon indices (with gradient through a trained tail)."""
+        ix = torch.as_tensor(icons, device=self.device)
+        if self.tail is None:
+            return self.G[ix]
+        u, inv = torch.unique(ix, return_inverse=True)
+        ctx = self.amp_ctx() if amp else contextlib.nullcontext()
+        with ctx:
+            v = self.tail(self.hcache[u] if amp else self.hcache[u].float())
+        return F.normalize(v.float(), dim=-1)[inv]
+
+    def __call__(self, texts: list, icons: list) -> torch.Tensor:
+        s = self._score(texts, icons, self.amp)
+        if self.amp and not bool(torch.isfinite(s).all()):
+            if torch.is_grad_enabled():
+                self.retries += 1
+                self.recent.append(1)
+            s = self._score(texts, icons, False)
+        elif self.amp and torch.is_grad_enabled():
+            self.recent.append(0)
+        return s
+
+    def _score(self, texts: list, icons: list, amp: bool) -> torch.Tensor:
+        uniq = list(dict.fromkeys(texts))
+        at = {t: i for i, t in enumerate(uniq)}
+        T = self.encode_text(uniq, amp)
+        ti = torch.tensor([at[t] for t in texts], device=self.device)
+        return self.logit_scale.exp() * (T[ti] * self.glyphs(icons, amp)).sum(-1)
+
+    @torch.no_grad()
+    def all_glyphs(self) -> torch.Tensor:
+        if self.tail is None:
+            return self.G
+        was = self.tail.training
+        self.tail.eval()
+        out = torch.cat([F.normalize(self.tail(self.hcache[s0:s0 + 128].float()).float(), dim=-1)
+                         for s0 in range(0, len(self.names), 128)])
+        self.tail.train(was)
+        return out
+
+    @torch.no_grad()
+    def score_lists(self, lists: list, chunk: int = 128) -> list:
+        was = self.text.training
+        self.text.eval()
+        G = self.all_glyphs()
+        uniq = list(dict.fromkeys(L["text"] for L in lists))
+        T = torch.cat([self.encode_text(uniq[s0:s0 + chunk], self.amp) for s0 in range(0, len(uniq), chunk)])
+        at = {t: i for i, t in enumerate(uniq)}
+        scale = self.logit_scale.exp()
+        out = [(scale * (G[torch.as_tensor(L["cands"], device=self.device)] @ T[at[L["text"]]])).float().cpu().numpy()
+               for L in lists]
+        self.text.train(was)
+        return out
+
+    def save(self, path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        keep = {n for n, p in self.text.named_parameters() if p.requires_grad}
+        torch.save({k: v.detach().cpu() for k, v in self.text.state_dict().items() if k in keep},
+                   path / "text_delta.pt")
+        np.savez(path / "glyph_vectors.npz", names=np.array(self.names),
+                 matrix=self.all_glyphs().cpu().numpy().astype(np.float32), model=self.a.model)
+        (path / "glyph.json").write_text(json.dumps({"logit_scale": float(self.logit_scale.detach()),
+                                                     "base_model": self.a.model}))
+        self.tok.save_pretrained(path)
+
+
 # --- cross-encoder and decoder rerankers ---------------------------------------------------
 
 class PairScorer:
     """One score per (query, icon document) pair: a cross-encoder's logit, or for a Qwen3
-    reranker logit(yes) - logit(no) at the last position (left padding)."""
+    reranker logit(yes) - logit(no) at the last position (left padding).
 
-    def __init__(self, a, docs: list, device: str, train: bool = True):
+    Picture tokens (--glyph-tokens k, cross-encoders only, session I): the icon document
+    starts with k <mask> tokens, and their input embeddings become <mask>'s embedding plus a
+    projection of the icon's glyph vector (frozen SigLIP 2 image tower -> MLP -> k vectors, as
+    LLaVA's projector). The MLP's last layer starts at zero, so the untrained model is the
+    plain cross-encoder reading k mask tokens. `names` (icon names, in docs' order) joins the
+    glyph vectors to the documents."""
+
+    def __init__(self, a, docs: list, device: str, train: bool = True, names: list = None,
+                 root: Path = None, out=None):
         from transformers import AutoTokenizer
         self.kind, self.device, self.a = a.kind, device, a
         self.amp = device == "cuda"
@@ -441,9 +736,46 @@ class PairScorer:
             if a.checkpointing and train:
                 self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             self.docs = docs
+        self.proj = None
+        if getattr(a, "glyph_tokens", 0):
+            if self.kind != "ce":
+                raise SystemExit("--glyph-tokens is for cross-encoders (kind ce)")
+            self._init_glyph(a, names, root, out, src)
+
+    def _init_glyph(self, a, names: list, root, out, src) -> None:
+        k, d = a.glyph_tokens, self.model.config.hidden_size
+        saved = Path(src) / "glyph_tokens.pt" if src and Path(src).is_dir() else None
+        if saved is not None and saved.exists():     # a trained run: its projector and its vectors
+            st = torch.load(saved, map_location="cpu")
+            G, miss = align_rows(st["names"], st["vectors"].numpy(), names)
+            if miss:
+                log(f"picture tokens: {miss} icons without a glyph vector (zeros)")
+        else:
+            G = glyph_vectors(a.glyph_model, names, self.device, root, out, a.glyph_vectors)
+            if a.glyph_shuffle:                       # the control: every icon gets another's glyph
+                G = G[derangement(len(G), a.seed)]
+            st = None
+        self.G = torch.tensor(G, dtype=torch.float32, device=self.device)
+        self.proj = nn.Sequential(nn.Linear(self.G.shape[1], d), nn.GELU(), nn.Linear(d, k * d)).to(self.device)
+        nn.init.zeros_(self.proj[2].weight)
+        nn.init.zeros_(self.proj[2].bias)
+        if st is not None:
+            self.proj.load_state_dict(st["proj"])
+        self.k, self.d, self.names = k, d, names
+        self.mask_id = self.tok.mask_token_id
+        self.ph = self.tok.mask_token * k + " "
+        log(f"picture tokens: {k} per icon from {self.G.shape[1]}-d glyph vectors"
+            f"{' (shuffled: the control)' if a.glyph_shuffle and st is None else ''}")
 
     def params(self) -> list:
-        return [p for p in self.model.parameters() if p.requires_grad]
+        ps = [p for p in self.model.parameters() if p.requires_grad]
+        return ps + (list(self.proj.parameters()) if self.proj is not None else [])
+
+    def param_groups(self) -> list:
+        g = [{"params": [p for p in self.model.parameters() if p.requires_grad]}]
+        if self.proj is not None:          # a new layer: its own, larger rate (as LLaVA's projector)
+            g.append({"params": list(self.proj.parameters()), "lr": self.a.glyph_lr})
+        return g
 
     def __call__(self, texts: list, icons: list) -> torch.Tensor:
         """Scores in fp32. Under AMP, a batch whose fp16 scores are not finite is scored
@@ -472,10 +804,29 @@ class PairScorer:
             # fp16 whatever its inputs, and Half scores crashed session G's step_fn
             w = self.lm.lm_head.weight
             return h.float() @ (w[self.yes] - w[self.no]).float()
+        if self.proj is not None:
+            return self._score_glyph(texts, icons, ctx)
         enc = self.tok(texts, [self.docs[i] for i in icons], padding=True, truncation="only_second",
                        max_length=a.max_len, return_tensors="pt").to(self.device)
         with ctx:
             return self.model(**enc).logits.squeeze(-1).float()
+
+    def _score_glyph(self, texts: list, icons: list, ctx) -> torch.Tensor:
+        mt = self.tok.mask_token
+        texts = [t.replace(mt, " ") for t in texts]          # the k mask tokens are the only ones
+        enc = self.tok(texts, [self.ph + self.docs[i] for i in icons], padding=True,
+                       truncation="only_second", max_length=self.a.max_len, return_tensors="pt").to(self.device)
+        ids = enc.pop("input_ids")
+        m = ids == self.mask_id
+        if not bool((m.sum(1) == self.k).all()):
+            raise RuntimeError(f"expected {self.k} picture tokens per pair, got {m.sum(1).tolist()}")
+        emb = self.model.get_input_embeddings()(ids)
+        with ctx:
+            delta = self.proj(self.G[torch.as_tensor(icons, device=self.device)])
+        new = emb[m].view(-1, self.k, self.d) + delta.float().view(-1, self.k, self.d).to(emb.dtype)
+        emb = emb.masked_scatter(m[..., None], new.reshape(-1, self.d))
+        with ctx:
+            return self.model(inputs_embeds=emb, **enc).logits.squeeze(-1).float()
 
     @torch.no_grad()
     def score_lists(self, lists: list, chunk: int = 64) -> list:
@@ -495,6 +846,9 @@ class PairScorer:
     def save(self, path: Path) -> None:
         self.model.save_pretrained(path, safe_serialization=True)
         self.tok.save_pretrained(path)
+        if self.proj is not None:          # the projector and the (possibly shuffled) vectors it read
+            torch.save({"proj": self.proj.state_dict(), "names": list(self.names), "vectors": self.G.cpu(),
+                        "k": self.k, "shuffle": bool(self.a.glyph_shuffle)}, path / "glyph_tokens.pt")
 
 
 # --- set-wise reranker over frozen first-stage vectors -------------------------------------
@@ -731,6 +1085,8 @@ def resolve(a, name: str):
         if r.kind in ("ce", "qwen"):
             r.lists = 1
             r.judge_per_epoch = min(r.judge_per_epoch, 60)
+        if r.kind == "glyph":
+            r.lists, r.epochs = 8, 1
     return r
 
 
@@ -895,16 +1251,21 @@ def meta(a, name: str, st: dict, m: dict) -> dict:
     return {"run": name, "kind": a.kind, "base_model": a.model, "first": a.first, "max_len": a.max_len,
             "max_doc_len": a.max_doc_len, "lora": a.lora, "feats": a.feats, "hidden": a.hidden,
             "layers": a.layers, "k": K, "qwen_instruction": QWEN_INSTRUCTION if a.kind == "qwen" else None,
-            "step": st["step"], "val": m, "residual": bool(a.residual)}
+            "step": st["step"], "val": m, "residual": bool(a.residual),
+            "glyph_tokens": a.glyph_tokens, "glyph_shuffle": bool(a.glyph_shuffle), "glyph_model": a.glyph_model,
+            "vision_layers": a.vision_layers}
 
 
 def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
     if a.kind == "qwen":
         _need_peft()
-    scorer = PairScorer(a, lists.docs, dev)
+    if a.kind == "glyph":
+        scorer = GlyphScorer(a, lists.names, dev, root=lists.root, out=a.out)
+    else:
+        scorer = PairScorer(a, lists.docs, dev, names=lists.names, root=lists.root, out=a.out)
     params = scorer.params()
     log(f"{name}: {a.model}, {sum(p.numel() for p in params) / 1e6:.1f}M trainable parameters")
-    groups = [{"params": params}]
+    groups = scorer.param_groups()
     beta = None
     if a.residual:            # score = CE + β · z(first stage); β learnt, at its own (larger) rate
         beta = nn.Parameter(torch.tensor(1.0, device=dev))

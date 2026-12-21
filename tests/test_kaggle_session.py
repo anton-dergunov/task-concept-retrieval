@@ -235,3 +235,11 @@ def test_the_deadman_kills_the_server_at_its_time(ks):
 def test_queue_minutes_follow_max_minutes(ks):
     assert ks._queue_minutes(["--run RR@qwen --max-minutes 270"]) == 290
     assert ks._queue_minutes(["--run A,B --max-minutes 100", "--run C"]) == 2 * 120 + 620
+
+
+def test_reranker_presets_go_to_train_rerank(ks):
+    assert ks._script("--run GLY@sb,GLY@sb-img --max-minutes 60") == ks.RERANK
+    assert ks._script("--run RR@mini-soft-gly,SET@large") == ks.RERANK
+    assert ks._script("--run F1@all-large") == ks.TRAIN
+    with pytest.raises(AssertionError):
+        ks._script("--run GLY@sb,F1@all")

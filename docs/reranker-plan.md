@@ -553,3 +553,53 @@ So the format-2 bundle stays as built (first stage + RR@mini-soft, w 0.40). Next
 and 4 stand. Item 3(b), the learned blend, now has three rerankers' pair scores on the 1k
 subset (mini-soft, bge-soft, Qwen). If combining them helps at all, that is where it would
 show.
+
+## 12. Session I: a second stage that sees the glyph (prepared 2026-12-21)
+
+§8–11 left one pattern: three text rerankers of very different size and kind blend to about
+the same place (+0.015 to +0.025 nDCG@5), while the VLM, which looks at the glyph images,
+reorders the same lists far better (0.808 vs 0.612). Every trained model reads only the
+icons' descriptions. Session I asks whether the glyph is the missing signal (§10 item 4),
+from two sides, each with a clean comparison. Cells: [kaggle-next-session.md](kaggle-next-session.md).
+
+| arm | what it is | compared with |
+|---|---|---|
+| GLY@sb | SigLIP 2 base: task text tower against frozen glyph vectors; the text tower is fine-tuned on mini-soft's lists and loss (full lists, 32 per step, 5 epochs, lr 2e-5) | its untrained base (zero-shot SigLIP) |
+| GLY@sb-img | + the last 4 of 12 vision blocks trained (lr 1e-5; their inputs cached once per glyph; 8 lists per step, 2 epochs) | GLY@sb: does adapting the image side to glyphs help? |
+| GLY@sb-vlm | GLY@sb on the VLM lists only (graded looking at the glyphs; the judge read descriptions), 8 epochs | GLY@sb: which labels carry the glyph signal |
+| GLY@so | SigLIP 2 so400m text tower (lr 1e-5) | GLY@sb: does tower size matter? |
+| RR@mini-soft-gly | mini-soft's exact recipe, plus 4 picture tokens: the glyph's SigLIP 2 base vector → MLP (projector, lr 1e-3, last layer zero-initialised) → 4 input embeddings added to 4 `<mask>` tokens at the start of the icon document | RR@mini-soft: the only change is the glyph |
+| RR@mini-soft-glyshuf | the same, each icon given another icon's glyph (a fixed derangement) | rules out "4 more tokens and a projector" |
+
+**Scoring.** All on full dev (SigLIP scores a task in ~17 ms on MPS). `sweep` blends each with
+the first stage; the new `sweep3` adds each to the deployed blend (first stage + mini-soft),
+both weights chosen on held-out halves, and compares it paired with mini-soft's own two-way
+blend on the same tasks.
+
+**Step 0 (Mac, 2026-12-21): zero-shot SigLIP 2 base** as a second stage over the first stage's
+top 20 (`GLY0@sb`, glyph vectors from method I1):
+
+| | nDCG@5 alone | two-way blend | three-way (with mini-soft) vs mini-soft's blend |
+|---|---:|---:|---:|
+| cased input (as method I1) | 0.413 | +0.001 [−0.000, +0.002] | −0.000 [−0.001, +0.001] |
+| lowercased (as SigLIP 2 was trained) | **0.437** | +0.002 [+0.000, +0.004] | +0.000 [−0.001, +0.001] |
+
+- Zero-shot SigLIP alone matches untrained mMiniLM (0.415) at a fraction of the cost, but
+  adds nothing to the deployed blend. Untrained mMiniLM added nothing either (§8) and +0.017
+  after fine-tuning, so training is the test.
+- **Lowercasing is worth +0.024 alone.** SigLIP 2 was trained on lowercased text; method I1
+  (`tcr/methods/image.py`) never lowercased, so its numbers since 2026-11-17 understate it.
+  The glyph scorer lowercases; I1 itself is unchanged (its cached query vectors would change).
+
+**Reading the results.** The glyph helps if RR@mini-soft-gly beats both RR@mini-soft and the
+shuffle control (val and blended dev), or if a GLY arm adds ≥ +0.005 nDCG@5 (interval above
+0) in `sweep3`. Then, and only then, a format-3 bundle (deployment cost: GLY@sb's text tower
+is ~1.1 GB in fp32, mostly its 256k-token embedding table; the picture tokens add nothing to
+mini-soft's cost but a lookup and a small MLP).
+
+**Engineering notes.** SigLIP's layout differs between transformers 4 (Kaggle) and 5 (Mac);
+the code handles both, and a run ships its own tokenizer so both read the same tokens. The
+vision tail run over cached block inputs reproduces the whole tower exactly (max |Δcos|
+0.0000 on the Mac in fp32). On the Mac's CPU, caching all glyphs' block inputs at batch 64
+held ~3 GB of activations and the memory watchdog paused the smoke test; the batch is 16 on
+CPU. `kaggle_session.py` now routes `GLY@` runs to train_rerank.py.
