@@ -419,6 +419,8 @@ fused score: mini-res 0.24, mini 0.41, mini-vlm 0.42, mini-soft 0.48.
    skipped steps and fp32 retries. The session also saves and ends itself in any state
    (f1-kaggle-run.md §3). Cells in [kaggle-next-session.md](kaggle-next-session.md).
    Scored on the 1k subset, blended, and set against mini-soft and bge-soft.
+   **H2 ran 2026-12-20/21; both runs finished** (fp32 from step 440, a third of an epoch):
+   §11.
 2. **The newest models in Emacs. Built 2026-12-19** (deployment.md "Format 2"): a format-2
    bundle, F1@all-large-para-all3k-vkd2 with two views fused by max + RR@mini-soft over its
    top 20, w 0.40 fitted on all of dev, the gate on the first stage's full-list z (best AUC
@@ -430,7 +432,8 @@ fused score: mini-res 0.24, mini 0.41, mini-vlm 0.42, mini-soft 0.48.
    (agentic-org-planner) learns a second ONNX graph. The work is in a fresh session, from
    [export-blend-handoff.md](export-blend-handoff.md). Default reranker: mini-soft. bge-soft
    only if scoring on full dev (~2 h of MPS) confirms it and its 4.3 s per task is accepted.
-   Qwen if session H beats both.
+   Qwen (session H2, §11) ties bge-soft in the blend at 10 s and 4.7 GB per task, so it does
+   not replace mini-soft.
 3. **The clean inflation test, as a learned blend** (Mac CPU, seconds; good as an author
    exercise in PyTorch). It is a small listwise model (ListNet) over per-candidate scalar
    features:
@@ -453,3 +456,100 @@ fused score: mini-res 0.24, mini 0.41, mini-vlm 0.42, mini-soft 0.48.
    - **Late interaction** (Design B, §3), never built.
    - **A gate from the CE's BCE head** instead of the blend's z-margin, once human labels
      exist.
+
+## 11. Session H2 (run 2026-12-20/21)
+
+Two arms, one per T4, each capped at 270 min: RR@qwen (unknown icons masked) and RR@qwen-soft
+(unknown icons get the teacher's soft targets). Both ran with the three changes of §10: fp32
+fallback, BCE weight 0, lr 1e-4. Both finished, wrote done.json, and reached the bucket.
+Scored on the Mac (`rerank_round7_score.sh`; `results/rerank/2026-12-21.md`), on the fixed
+1,000-task subset like bge.
+
+**What happened to fp16.** This time no score went non-finite: 0 fp32 retries, and |s| stayed
+at or below 3 throughout (mean 0.6–1.2), with BCE off. Instead, between steps 420 and 440 both
+runs skipped 9–13 optimizer steps in a row (inf gradients). The AMP scaler halved its scale
+each time, from 256 (soft) and 4,096 (mask) down to 0.5, and at step 440 both runs switched to
+fp32 for good. The same step in both runs, with the same seed and so the same batches, points
+to particular batches overflowing the backward pass, not to a slow drift of the scores' level.
+§10's diagnosis was half right: fp16 was the cause, but here the overflow was in the
+gradients, with the scores bounded. Qwen3 was trained in bf16, and the T4 has no bf16.
+The fallback did its job: both runs went on without a NaN. The cost: fp32 on a T4 is ~2.6×
+slower (4.9 → ~13 s/step). At the cap the runs had done a third of an epoch (1,393 and 1,440
+of 4,176 steps), and the last evaluation was the best in both, so both were still rising.
+
+**Validation on Kaggle** (the 600 pool val rows; the deployed big model's own order 0.620 there):
+
+| arm | base (untrained) | step 1044 | last (best) | epoch |
+|---|---:|---:|---:|---:|
+| RR@qwen | 0.445 | 0.522 | 0.545 (step 1,393) | 0.33 |
+| RR@qwen-soft | 0.445 | 0.555 | 0.560 (step 1,440) | 0.34 |
+
+For comparison: session H's mask run also had 0.522 at step 1044, at twice the learning rate;
+mini-soft reached 0.565 after 1.75 epochs, bge 0.559 after 1, bge-soft 0.601 after 2.
+
+**Silver dev, the 1,000-task subset** (gold + g1–g6; the first stage has 0.663 there; blend
+weight chosen on held-out halves, `~bcv`):
+
+| method | alone nDCG@5 | Δ alone | blended nDCG@5 | Δ blended [95%] | w chosen | hit@1 blended |
+|---|---:|---:|---:|---:|---|---:|
+| RR@bge (§8) | 0.614 | −0.049 | 0.684 | +0.021 [+0.015, +0.027] | | 0.812 |
+| RR@bge-soft (§9) | 0.647 | −0.015 | 0.688 | +0.025 [+0.018, +0.033] | 0.50 / 0.55 | 0.812 |
+| **RR@qwen** | 0.616 | −0.047 | 0.683 | +0.020 [+0.013, +0.027] | 0.45 / 0.50 | 0.809 |
+| **RR@qwen-soft** | 0.639 | −0.024 | 0.687 | +0.025 [+0.018, +0.031] | 0.40 / 0.50 | 0.810 |
+
+Paired, on the same tasks (`silver_paired.py`, blended rankings; mini-soft's from full dev,
+restricted to the subset):
+
+| A vs B | Δ nDCG@5 [95%] | Personal | Realistic | hit@1 A / B only |
+|---|---:|---:|---:|---:|
+| qwen-soft vs mini-soft | +0.006 [−0.000, +0.012] | +0.006 [−0.003, +0.016] | +0.020 [+0.003, +0.040] | 41 / 48 (p 0.53) |
+| qwen vs mini-soft | +0.002 [−0.005, +0.009] | +0.002 [−0.009, +0.011] | +0.031 [+0.013, +0.050] | 42 / 50 (p 0.47) |
+| qwen-soft vs bge-soft | −0.001 [−0.008, +0.005] | +0.003 [−0.008, +0.013] | −0.005 [−0.024, +0.015] | 46 / 48 (p 0.92) |
+| qwen-soft vs qwen | +0.004 [+0.000, +0.008] | +0.005 [−0.001, +0.011] | −0.011 [−0.025, +0.001] | 19 / 18 |
+
+CPU latency per task (4 threads, 20 pairs in one batch): Qwen 10.1 s p50 (11.0 s p95), 4.67 GB
+peak RSS. mMiniLM: 0.47 s and 1.1 GB; bge: 4.3 s and 2.2 GB.
+
+### What it shows
+
+- **Per step, Qwen learns fastest.** After a third of an epoch, Qwen alone equals bge after a
+  full epoch (0.616 vs 0.614 on the subset), and qwen-soft is close to bge-soft after two
+  (0.639 vs 0.647). Its untrained base was also the best of the three (0.445, against 0.399
+  and 0.368). An LLM reranker is the most sample-efficient starting point here.
+- **In the blend, model size stops mattering.** Three very different second stages blend to
+  about the same place: mMiniLM (118M encoder) +0.015 to +0.017, bge (568M encoder) +0.021 to
+  +0.025, Qwen (0.6B decoder, LoRA) +0.020 to +0.025. qwen-soft and bge-soft tie exactly
+  (−0.001, hit@1 46 / 48). What a text cross-encoder adds to the dual encoder seems capped by
+  what text can see. The VLM, which sees the glyph, adds +0.196 over its lists (§8, §9). The
+  next real gain is more likely a glyph-aware second stage (§10 item 4) than a bigger text
+  model.
+- **Soft targets, the same pattern a third time.** Alone they add +0.023 (0.616 → 0.639); in
+  the blend, +0.004. The same as mMiniLM (+0.031 / +0.002) and bge (+0.033 / +0.004, with a
+  second epoch). Soft targets pull a reranker towards the first stage, and the blend already
+  provides that.
+- **Realistic is the one place Qwen beats mini-soft clearly** (+0.020 and +0.031). Realistic
+  is the set closest to the agenda's tasks. But the intervals are wide, Personal shows nothing (+0.006, +0.002), and the two Qwen arms disagree
+  there (qwen-soft vs qwen −0.011). A hint to check on human labels, not a result.
+- **Undertrained, and a full epoch does not fit.** In fp32 one epoch is ~15 h, more than a
+  12 h Kaggle session. In fp16 it would be ~5.7 h, but fp16 overflows. Finishing it would be
+  for learning (e.g. a loss-scaling or clamping study of bf16-trained models on fp16
+  hardware), not for the agenda: the blend has already caught up with bge-soft, and bge's
+  second epoch (with soft targets) added only +0.004 to its blend.
+
+### The verdict for the export: mini-soft stays
+
+- **Gain:** over mini-soft, qwen-soft adds +0.006 nDCG@5 (interval touching 0) and nothing in
+  hit@1 (41 / 48). This is the same as bge-soft's +0.007, already judged not worth its cost
+  (§9, export-blend-handoff.md).
+- **Cost:** 10 s per task on CPU (21× mini-soft) and 4.7 GB peak RSS (vs 1.1 GB), on top of
+  the first stage. The ~1 min budget (§7) allows the time. The memory is the problem: the big
+  model must not burden a busy 16 GB Mac (deployment.md "Two models").
+- **Against bge-soft:** a tie, at more than twice bge's time and memory. If any reranker ever
+  replaces mini-soft, it is bge-soft first, after scoring on full dev.
+- **Export:** Qwen would need a new export path (a decoder with merged LoRA, the yes/no logits
+  at the last token), and fp16 ONNX risks the same overflow.
+
+So the format-2 bundle stays as built (first stage + RR@mini-soft, w 0.40). Next: §10 items 3
+and 4 stand. Item 3(b), the learned blend, now has three rerankers' pair scores on the 1k
+subset (mini-soft, bge-soft, Qwen). If combining them helps at all, that is where it would
+show.

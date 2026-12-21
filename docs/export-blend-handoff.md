@@ -5,6 +5,10 @@
 > and `task-icon-reranker-mminilm`. Left: the HF upload, re-export with `--revision`, the bundle
 > into `icons/task-matcher/`, the agenda in Emacs once (the author). Results: deployment.md
 > "Format 2" and "Deployed".
+>
+> **2026-12-21:** session H2's Qwen reranker (reranker-plan.md §11) ties bge-soft in the blend
+> (+0.006 nDCG@5 over mini-soft on the 1k subset, no hit@1 gain) at 10 s and 4.7 GB per task.
+> mini-soft stays; nothing in the bundle changes.
 
 For a fresh session. Background: [reranker-plan.md](reranker-plan.md) §8–10;
 the export so far: [deployment.md](deployment.md).
@@ -22,7 +26,8 @@ measured on silver dev (gold + g1–g6, 3,230 tasks):
 
 The blend's weight was chosen on held-out halves (0.40 / 0.35). bge-soft would add +0.007
 nDCG@5 over mini-soft (1k subset, no hit@1 gain) at 4.3 s and 2.2 GB, so mini-soft is the
-default. The author accepts up to ~1 min per task (icons are cached and backfilled;
+default. RR@qwen-soft (session H2) blends to the same place as bge-soft (+0.006 over mini-soft)
+at 10.1 s and 4.7 GB, so it is no candidate either (reranker-plan.md §11). The author accepts up to ~1 min per task (icons are cached and backfilled;
 reranker-plan.md §7).
 
 The author has allowed changes to agentic-org-planner whenever the work needs them
