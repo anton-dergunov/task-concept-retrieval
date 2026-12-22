@@ -789,3 +789,134 @@ refuses it with a trained vision tail). A run saves the shuffled matrix under th
 names, so the Mac scores it as trained (checked on the smoke run). `GlyphTail` recomputes its
 blocks in backward when `checkpointing` is set. Same outputs and gradients as without
 (tested); estimated ~13 of the T4's 15 GB for so400m at 8 lists, against ~19 GB without.
+
+### Results (run and scored 2026-12-22)
+
+All four runs finished on Kaggle. GLY@so-img hit its 360-min cap at step 12,200 of 12,264
+(2.98 epochs), with its last evaluation the best. GLY@sb-shuf stopped on patience at 4.25
+epochs. Scored on full dev on the Mac (`rerank_round7_score.sh cheap`;
+`results/rerank/2026-12-22.md`); paired numbers from `silver_paired.py`.
+
+**Validation on Kaggle** (the same 1,000 pool val lists; the first stage has 0.633 there;
+session I's runs for reference):
+
+| arm | base | best | at | train min | peak GB |
+|---|---:|---:|---|---:|---:|
+| GLY@sb (I) | 0.384 | 0.599 | 4.75 of 5 epochs | 11 | 3.6 |
+| GLY@sb-s1 | 0.384 | 0.595 | 4 of 5 | 11 | 2.9 |
+| GLY@sb-shuf | 0.245 | 0.551 | 3.25 (stopped at 4.25) | 10 | 3.6 |
+| GLY@sb-img (I) | 0.384 | 0.614 | 2 of 2 | 83 | 9.9 |
+| GLY@so (I) | 0.421 | 0.616 | 4.75 of 5 | 45 | 10.4 |
+| GLY@so-shuf | 0.247 | 0.556 | 5 of 5 | 50 | 10.4 |
+| **GLY@so-img** | 0.421 | **0.651** | 2.98 of 3 (cap; +0.002 per quarter epoch at the end) | 361 | 12.9 |
+
+**Silver dev, all 3,230 tasks** (gold + g1–g6; the first stage 0.661 / hit@1 0.782; mini-soft's
+two-way blend, what the agenda runs, 0.678):
+
+| method | alone nDCG@5 | judged@1 | two-way `~bcv` | Δ vs first | three-way `~bcv3` (+ mini-soft) | Δ vs mini-soft's `~bcv` [95%] | hit@1 w / l |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GLY@sb (I) | 0.608 | 0.936 | 0.684 | +0.023 | 0.689 | +0.011 [+0.008, +0.015] | 141 / 91 |
+| GLY@sb-s1 | 0.611 | 0.940 | 0.683 | +0.022 | 0.690 | +0.012 [+0.009, +0.014] | 104 / 54 |
+| GLY@sb-shuf | 0.548 | 0.904 | 0.673 | +0.012 | 0.684 | +0.006 [+0.003, +0.008] | 95 / 61 |
+| GLY@so (I) | 0.627 | 0.940 | 0.690 | +0.029 | 0.695 | +0.017 [+0.014, +0.020] | 144 / 85 |
+| GLY@so-shuf | 0.552 | 0.903 | 0.675 | +0.014 | 0.683 | +0.005 [+0.002, +0.007] | 102 / 78 |
+| **GLY@so-img** | **0.664** | 0.965 | **0.697** | +0.036 [+0.032, +0.041] | **0.700** | **+0.021 [+0.018, +0.025]** | 193 / 106 |
+
+Paired, per eval set:
+
+| A vs B | view | Δ nDCG@5 [95%] | Personal | Realistic | hit@1 A / B only |
+|---|---|---:|---:|---:|---:|
+| sb-shuf vs sb | alone | −0.060 [−0.067, −0.053] | −0.046 | −0.092 | 315 / 550 |
+| so-shuf vs so | alone | −0.075 [−0.082, −0.068] | −0.067 | −0.096 | 296 / 577 |
+| sb-s1 vs sb | alone | +0.003 [−0.001, +0.007] | +0.006 | +0.001 | 209 / 223 |
+| sb-shuf vs sb | `~bcv3` | **−0.005 [−0.009, −0.003]** | −0.001 [−0.006, +0.004] | −0.011 [−0.020, −0.002] | 100 / 116 |
+| so-shuf vs so | `~bcv3` | **−0.012 [−0.015, −0.009]** | −0.009 [−0.014, −0.005] | −0.012 [−0.021, −0.003] | 92 / 127 |
+| sb-s1 vs sb | `~bcv3` | +0.000 [−0.002, +0.003] | +0.004 | +0.002 | 64 / 64 |
+| so-img vs so | alone | +0.037 [+0.032, +0.042] | +0.035 | +0.045 | 316 / 183 |
+| so-img vs so | `~bcv` | +0.007 [+0.004, +0.010] | +0.002 | +0.014 | 115 / 87 |
+| so-img vs so | `~bcv3` | +0.004 [+0.001, +0.007] | −0.001 | +0.010 | 117 / 89 |
+| so-img vs the first stage | alone | +0.003 [−0.004, +0.010] | −0.026 [−0.036, −0.015] | +0.000 | 354 / 324 |
+| so-img `~bcv3` vs so-img `~bcv` (what mini-soft adds) | | +0.003 [+0.000, +0.005] | −0.000 | +0.004 | 77 / 53 |
+| so-img `~bcv` vs mini-soft `~bcv` (a swap) | | +0.019 [+0.015, +0.023] | +0.010 [+0.004, +0.016] | +0.021 [+0.007, +0.035] | 187 / 124 |
+
+### What it shows
+
+- **The picture matters: by the reading rule, for both towers.** Shuffling the glyph vectors
+  costs −0.005 (sb) and −0.012 (so) in the three-way blend, intervals below 0. Two runs of
+  one recipe land +0.000 apart there (sb vs sb-s1), and +0.003 alone. Alone, shuffling costs
+  −0.060 and −0.075, on Personal and Realistic both.
+- **But the shuffled arms keep part of the gain, so it splits.** Over mini-soft's blend
+  sb-shuf adds +0.006 of GLY@sb's +0.011, and so-shuf +0.005 of GLY@so's +0.017. About half of
+  base's gain is the picture, and ~70% of so400m's. The rest is icon identity: a text tower
+  learning which tasks go with which of 2,862 fixed vectors, as a classifier would. The
+  shuffled vectors still carry SigLIP's geometry, now attached to the wrong icons (look-alike
+  glyphs sit close, their icons need not), which works against the classifier. So the
+  identity share is if anything understated.
+- **Identity alone goes surprisingly far.** Trained against vectors that show the wrong
+  picture, the text tower climbs from 0.25 to 0.55 on val. On dev it reaches 0.548 / 0.552
+  alone, not far below mini-soft's 0.590, which reads every icon's description. 32.7k
+  training lists are enough to learn a per-icon classifier for most icons that matter.
+- **So400m's extra over base is all picture.** Shuffled, the two towers land at the same
+  place (0.548 vs 0.552 alone, +0.006 vs +0.005 in the blend): they learn identity equally
+  well. Unshuffled, so400m is ahead by +0.019 alone and +0.006 in the blend. The bigger image
+  tower's vectors say more about the glyph, and its text tower learns to read them.
+- **GLY@so-img is the first second stage that matches the first stage on its own** (0.664 vs
+  0.661, val 0.651 vs 0.633). That holds on the public sets only: on Personal it is −0.026
+  alone. In the blends it adds less than alone, as always: +0.007 over GLY@so two-way and
+  +0.004 three-way, Realistic +0.010, Personal −0.001. With so-img in the blend, mini-soft adds
+  only +0.003 [+0.000, +0.005]: the three-way weights put 0.10–0.20 on mini-soft against
+  0.45–0.50 on GLY. **First stage + GLY@so-img, two-way, is +0.019 over what the agenda runs,
+  without mini-soft.** Training the vision tail costs nothing at inference. The glyph vectors
+  are computed once at export, so so-img runs at GLY@so's 230 ms and 2.4 GB.
+- **A confound in every `-img` result, §12's included.** Both `-img` presets train at 8 lists
+  per step, against 32 for their text-only partners, at the same learning rate: 4× the
+  optimizer steps per epoch. At equal steps (4,088), so-img leads GLY@so by +0.013 on val
+  (0.624 vs 0.611), against +0.035 best to best. On base the steps may explain all of it:
+  at 4,088 steps sb-img is *behind* GLY@sb (0.585 vs 0.596), and it ends ahead only after
+  twice GLY@sb's steps. So part of what §12 and this section call "training the image side"
+  may be the smaller batch. Session K (§15) separates the two.
+- **Engineering.** The checkpointed vision tail fit as estimated (12.9 GB peak, 1.69 s/step).
+  The shuffled runs saved their deranged matrix under the original names and scored on the
+  Mac as trained.
+
+### Next
+
+1. **A format-3 bundle (Mac, independent of session K).** §13 item 2's condition holds: the
+   shuffled control is clearly worse. The candidate is the first stage + GLY@so-img, two-way
+   (0.697, and it drops mini-soft's 470 ms), or three-way with mini-soft (0.700, +0.003 for
+   470 ms and 1.1 GB). The fitted weights and the gate come from `rerank_eval.py deploy` with
+   a GLY input. The text tower exports to ONNX; the trained tail's glyph vectors ship as a
+   fixed matrix, so no image tower runs in the agenda. The open question is memory: 2.4 GB in
+   fp32, most of it the 256k-token embedding table. fp16 would halve it, and pruning the
+   vocabulary to the tokens EN/ES/RU text uses would cut most of the table.
+2. **Session K on Kaggle (§15):** batch size or vision tail. It decides how the `-img` gains
+   read, and whether the deployed tower's recipe needs the tail at all.
+
+## 15. Session K: batch size or vision tail (prepared 2026-12-22)
+
+§14 found that both `-img` arms took 4× the optimizer steps of their text-only partners. This
+session runs each text-only partner on its `-img` arm's exact schedule. In the same session,
+it tries a deeper image side at the same batch size. Cells:
+[kaggle-next-session.md](kaggle-next-session.md).
+
+| arm | what it is | compared with |
+|---|---|---|
+| GLY@so-b8 | GLY@so at 8 lists per step for 3 epochs (lr 1e-5): GLY@so-img's schedule step for step, no vision tail | GLY@so-img: the vision tail's own effect; GLY@so: the batch's |
+| GLY@sb-b8 | GLY@sb at 8 lists per step for 2 epochs (lr 2e-5): GLY@sb-img without its tail | GLY@sb-img, GLY@sb |
+| GLY@sb-img8 | GLY@sb-img with the last 8 of 12 vision blocks trained (checkpointed) | GLY@sb-img: does a deeper image side help? Same batch, so not confounded |
+
+**The reading rule (fixed before the results).** The vision tail's effect is `-img` − `-b8`.
+The batch's effect is `-b8` − its 32-list partner. Both are paired, alone and in `~bcv3`.
+The yardstick is §14's seed gap, sb vs sb-s1: +0.003 [−0.001, +0.007] alone, +0.000 in
+`~bcv3`.
+- **The tail is real** if so-img − so-b8 is above that gap with its interval above 0 (alone,
+  and in `~bcv3` at least +0.003). Then a deeper tail (sb-img8 vs sb-img) is worth pushing on
+  so400m.
+- **The steps did it** if so-b8 lands within the gap of so-img. The deployed tower's recipe is
+  then text-only at 8 lists (45 min instead of 6 h), and sb-img8 is read only as "depth with
+  no tail effect to deepen".
+- In between, the split is what gets reported, as for the shuffle in §14.
+
+**Engineering.** The new presets need no new code; `GlyphTail` checkpoints any depth. A Mac
+smoke run of a vision tail now uses 2 lists per step: GLY@sb-img8's smoke at 8 lists (8 fp32
+blocks over up to ~160 glyphs a step) was paused by the memory watchdog (6 GB).

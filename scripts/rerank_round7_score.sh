@@ -33,6 +33,10 @@ done
 for m in GLY@sb-shuf GLY@sb-s1 GLY@so-shuf GLY@so-img; do
   score "$m"
 done
+# session K: the -img arms' schedules without their tail (8 lists per step), a deeper tail on base
+for m in GLY@so-b8 GLY@sb-b8 GLY@sb-img8; do
+  score "$m"
+done
 score RR@mini --cands vlm            # the VLM's own 20 icons: direct comparison
 for m in RR@mini SET@large; do score "$m" --subset 1000; done   # the slow models' tasks
 if [ "${1:-all}" != "cheap" ]; then

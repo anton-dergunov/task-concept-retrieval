@@ -165,6 +165,13 @@ PRESETS = {
     "GLY@so-shuf": {**_GLY, "model": "google/siglip2-so400m-patch16-256", "lr": 1e-5, "glyph_shuffle": True},
     "GLY@so-img": {**_GLY, "model": "google/siglip2-so400m-patch16-256", "lr": 1e-5, "vision_layers": 4,
                    "epochs": 3, "lists": 8, "checkpointing": True},
+    # session K (reranker-plan.md §15): the -img arms trained at 8 lists per step against 32 for
+    # their text-only partners, at the same lr, so 4x the steps. -b8 is the text-only run on the
+    # -img arm's exact schedule (vision effect = -img - -b8; batch effect = -b8 - its 32-list
+    # partner); sb-img8 trains the last 8 of 12 vision blocks (checkpointed) at sb-img's batch
+    "GLY@so-b8": {**_GLY, "model": "google/siglip2-so400m-patch16-256", "lr": 1e-5, "epochs": 3, "lists": 8},
+    "GLY@sb-b8": {**_GLY, "epochs": 2, "lists": 8},
+    "GLY@sb-img8": {**_GLY, "vision_layers": 8, "epochs": 2, "lists": 8, "checkpointing": True},
 }
 DEFAULTS = {"kind": "ce", "model": None, "first": _LARGE_FIRST, "lr": 3e-5, "epochs": 1, "lists": 4,
             "judge_per_epoch": 16000, "group": 8, "unknown": "mask", "soft_weight": 0.3, "soft_tau": 1.0,
@@ -1110,8 +1117,8 @@ def resolve(a, name: str):
         if r.kind in ("ce", "qwen"):
             r.lists = 1
             r.judge_per_epoch = min(r.judge_per_epoch, 60)
-        if r.kind == "glyph":
-            r.lists, r.epochs = 8, 1
+        if r.kind == "glyph":       # a trained vision tail: ~20 glyphs per list through its fp32 blocks
+            r.lists, r.epochs = (2 if r.vision_layers else 8), 1
     return r
 
 
