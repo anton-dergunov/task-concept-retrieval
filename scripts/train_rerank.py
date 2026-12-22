@@ -156,6 +156,15 @@ PRESETS = {
     # another icon's glyph: the control for "4 more tokens and a projector"
     "RR@mini-soft-gly": {**_MINI, "unknown": "soft", "glyph_tokens": 4},
     "RR@mini-soft-glyshuf": {**_MINI, "unknown": "soft", "glyph_tokens": 4, "glyph_shuffle": True},
+    # session J (reranker-plan.md §14): is GLY's gain the picture or the icon's identity? -shuf
+    # gives each icon another icon's glyph vector (the CE control's derangement, seed 0, the same
+    # training order); -s1 is GLY@sb with seed 1, the yardstick for a gap between two runs;
+    # -img on so400m trains its last 4 vision blocks (checkpointed: they would not fit a T4)
+    "GLY@sb-shuf": {**_GLY, "glyph_shuffle": True},
+    "GLY@sb-s1": {**_GLY, "seed": 1},
+    "GLY@so-shuf": {**_GLY, "model": "google/siglip2-so400m-patch16-256", "lr": 1e-5, "glyph_shuffle": True},
+    "GLY@so-img": {**_GLY, "model": "google/siglip2-so400m-patch16-256", "lr": 1e-5, "vision_layers": 4,
+                   "epochs": 3, "lists": 8, "checkpointing": True},
 }
 DEFAULTS = {"kind": "ce", "model": None, "first": _LARGE_FIRST, "lr": 3e-5, "epochs": 1, "lists": 4,
             "judge_per_epoch": 16000, "group": 8, "unknown": "mask", "soft_weight": 0.3, "soft_tau": 1.0,
@@ -507,15 +516,25 @@ class GlyphTail(nn.Module):
     cached inputs to those blocks: only they train (GLY@sb-img), and the frozen first blocks
     are computed once per glyph instead of every step."""
 
-    def __init__(self, vision, n: int):
+    def __init__(self, vision, n: int, ckpt: bool = False):
         super().__init__()
         self.layers = nn.ModuleList(list(vision.encoder.layers)[-n:])
         self.post, self.head = vision.post_layernorm, vision.head
+        self.ckpt = ckpt        # recompute each block in backward: keeps only its input (so400m)
+
+    @staticmethod
+    def _block(layer, h: torch.Tensor) -> torch.Tensor:
+        o = layer(h, None)
+        return o[0] if isinstance(o, tuple) else o       # a tuple in transformers 4, a tensor in 5
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
+        ckpt = self.ckpt and self.training and torch.is_grad_enabled()
         for layer in self.layers:
-            o = layer(h, None)
-            h = o[0] if isinstance(o, tuple) else o      # a tuple in transformers 4, a tensor in 5
+            if ckpt:
+                from torch.utils.checkpoint import checkpoint
+                h = checkpoint(self._block, layer, h, use_reentrant=False)
+            else:
+                h = self._block(layer, h)
         return self.head(self.post(h))
 
 
@@ -536,6 +555,9 @@ class GlyphScorer:
         self.max_len = a.max_len or 64
         self.lower = getattr(a, "lower", True)
         run = Path(a.init) if a.init else None
+        shuffle = bool(getattr(a, "glyph_shuffle", False))
+        if shuffle and getattr(a, "vision_layers", 0):
+            raise SystemExit("--glyph-shuffle is for fixed glyph vectors (vision_layers 0)")
         # a trained run's own tokenizer: the same tokens whatever transformers version reads it
         self.tok = AutoTokenizer.from_pretrained(run if run and (run / "tokenizer_config.json").exists() else a.model)
         self.tail, self.hcache = None, None
@@ -561,6 +583,9 @@ class GlyphScorer:
         self.logit_scale = nn.Parameter(torch.tensor(scale0, device=device))
         if self.tail is None:
             G = glyph_vectors(a.model, names, device, root, out, str(run / "glyph_vectors.npz") if run else a.glyph_vectors)
+            if shuffle and not run:                    # the control (a trained run saved its vectors shuffled)
+                G = G[derangement(len(G), a.seed)]
+                log("glyph vectors shuffled: every icon has another icon's glyph (the control)")
             self.G = torch.tensor(G, device=device)
         self.model = self.text                         # what train/eval mode applies to
 
@@ -583,7 +608,7 @@ class GlyphScorer:
         self.hcache = torch.cat(hs)
         for p in vision.parameters():
             p.requires_grad_(False)
-        self.tail = GlyphTail(vision, n).to(self.device)
+        self.tail = GlyphTail(vision, n, ckpt=bool(getattr(self.a, "checkpointing", False))).to(self.device)
         for p in self.tail.parameters():
             p.requires_grad_(True)
         with torch.inference_mode():                   # the tail over the cache = the whole tower

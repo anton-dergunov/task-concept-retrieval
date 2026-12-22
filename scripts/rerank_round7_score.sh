@@ -6,7 +6,7 @@
 # finished tasks come from the pair cache (.cache/tcr/rerank/), so models scored before cost
 # only their loading. Log: data/private/rerank/score.log
 #
-#   bash scripts/rerank_round7_score.sh            # everything (session I: the glyph arms, ~1 h, mostly MPS)
+#   bash scripts/rerank_round7_score.sh            # everything (session J's new arms: a few minutes)
 #   bash scripts/rerank_round7_score.sh cheap      # skip the slow models (bge, Qwen)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -27,6 +27,10 @@ for m in SET@large SET@large-nofs PW@large SET@small SET@small-oof RR@mini RR@mi
 done
 # session I: second stages that see the glyph (SigLIP: ~1 min each; picture-token CEs ~11 min), full dev
 for m in GLY0@sb GLY@sb GLY@sb-img GLY@sb-vlm GLY@so RR@mini-soft-gly RR@mini-soft-glyshuf; do
+  score "$m"
+done
+# session J: the GLY shuffle controls, a second seed, so400m with its vision tail trained (~1 min each)
+for m in GLY@sb-shuf GLY@sb-s1 GLY@so-shuf GLY@so-img; do
   score "$m"
 done
 score RR@mini --cands vlm            # the VLM's own 20 icons: direct comparison

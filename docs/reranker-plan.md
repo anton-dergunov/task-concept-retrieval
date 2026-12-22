@@ -742,7 +742,7 @@ blends do not climb by picking icons the judge never saw.
 1. **The GLY shuffle control** (Kaggle, ~15 min on one T4): GLY@sb with the glyph vectors
    deranged across icons, as the picture-token control was. If it matches GLY@sb, the gain
    is icon identity learned from the training lists, not the picture. That must be settled
-   before the glyph tower goes into the agenda.
+   before the glyph tower goes into the agenda. Prepared as session J (§14).
 2. **If the control fails** (the shuffled run is clearly worse): a format-3 bundle. The first
    stage + mini-soft + GLY@so (or GLY@sb if memory decides), blended linearly with weights
    fitted on all of dev (`rerank_eval.py deploy` grows a third input), and the gate refitted.
@@ -751,3 +751,41 @@ blends do not climb by picking icons the judge never saw.
 3. **The glyph tower, pushed** (one Kaggle session): so400m with the last vision blocks
    trained, for more epochs (sb-img was still rising). Image-side training added +0.020 alone
    but only +0.001 in the blend, so this is for learning more than for the agenda.
+
+## 14. Session J: picture or identity, and the glyph tower pushed (prepared 2026-12-22)
+
+§13's item 1 with item 3 in the same session. Cells: [kaggle-next-session.md](kaggle-next-session.md).
+
+| arm | what it is | compared with |
+|---|---|---|
+| GLY@sb-shuf | GLY@sb with each icon given another icon's glyph vector (the derangement of RR@mini-soft-glyshuf, seed 0; the same training order as GLY@sb) | GLY@sb |
+| GLY@so-shuf | the same for GLY@so, the model meant for a format-3 bundle | GLY@so |
+| GLY@sb-s1 | GLY@sb with seed 1 (another list order) | GLY@sb: how far two runs of one recipe land apart |
+| GLY@so-img | GLY@so plus its last 4 of 27 vision blocks trained (lr 1e-5, cached block inputs, 8 lists per step, 3 epochs; the blocks checkpointed to fit a T4) | GLY@so, and GLY@sb-img vs GLY@sb |
+
+**Why a control is needed.** With frozen glyph vectors, a text tower can learn which tasks
+go with which of 2,862 nearly orthogonal vectors, as a 2,862-way classifier, without using
+what the vectors show. The picture-token CE did exactly that (§12). The shuffled arm keeps
+everything but the link between an icon and its picture. Zero-shot it starts lower (0.19 on
+the Mac smoke run against GLY@sb's 0.38), so the question is where training takes it.
+
+**The reading rule (fixed before the results).** For each pair (sb, so), compare the shuffled
+arm's `sweep3` gain over mini-soft's blend, paired, with the unshuffled run's.
+- **The picture matters** if the shuffled arm adds clearly less: the paired Δ (shuffled −
+  unshuffled, both `~bcv3`) has its interval below 0 and is larger than the gap between
+  GLY@sb and GLY@sb-s1.
+- **Identity** if it adds about as much (within the seed gap). GLY would still help the agenda,
+  since dev's tasks are unseen and a learned per-icon classifier generalizes to new tasks. But
+  the story changes, and a cheaper text-only classifier over the first stage's vectors might
+  do the same (the set models over frozen vectors did not, §9, which makes this unlikely).
+- In between (the shuffled arm keeps part of the gain): the gain splits into picture and
+  identity, and the split is what gets reported.
+
+GLY@so-img is read alone and in `sweep3` against GLY@so. Image-side training added +0.020
+alone on base but only +0.001 in the blend (§12), so a gain in the blend is not expected.
+
+**Engineering.** `GlyphScorer` deranges fixed glyph vectors when `glyph_shuffle` is set (it
+refuses it with a trained vision tail). A run saves the shuffled matrix under the original
+names, so the Mac scores it as trained (checked on the smoke run). `GlyphTail` recomputes its
+blocks in backward when `checkpointing` is set. Same outputs and gradients as without
+(tested); estimated ~13 of the T4's 15 GB for so400m at 8 lists, against ~19 GB without.

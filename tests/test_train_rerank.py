@@ -393,3 +393,60 @@ def test_glyph_scorer_scores_each_pair_as_its_texts_cosine():
     for j, (t, i) in enumerate([("a", 0), ("b", 3), ("a", 4)]):
         want = torch.exp(torch.tensor(2.0)) * torch.dot(torch.nn.functional.normalize(vec[t], dim=0), sc.G[i])
         assert torch.isclose(s[j], want, atol=1e-5)
+
+
+def _glyph_scorer(monkeypatch, **kw):
+    """GlyphScorer.__init__ without a download: a stub text tower and tokenizer, glyph vectors
+    0..n-1 along their first axis."""
+    import numpy as np
+    import transformers
+
+    class Text(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embeddings = torch.nn.Module()
+            self.embeddings.token_embedding = torch.nn.Embedding(4, 2)
+
+    G = np.zeros((7, 3), np.float32)
+    G[:, 0] = np.arange(7)
+    monkeypatch.setattr(tr, "siglip_text", lambda hf_id: Text())
+    monkeypatch.setattr(tr, "glyph_vectors", lambda *a, **k: G.copy())
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", staticmethod(lambda *a, **k: None))
+    a = Namespace(model="stub", init=None, max_len=64, glyph_vectors="", vision_layers=0, seed=0, **kw)
+    return tr.GlyphScorer(a, [f"i{j}" for j in range(7)], "cpu", train=False), G
+
+
+def test_glyph_scorer_shuffles_fixed_vectors_only_for_the_control(monkeypatch):
+    sc, G = _glyph_scorer(monkeypatch, glyph_shuffle=True)
+    assert sc.G[:, 0].tolist() == G[tr.derangement(7, 0), 0].tolist()
+    assert (sc.G[:, 0] != torch.arange(7)).all()
+    sc, G = _glyph_scorer(monkeypatch, glyph_shuffle=False)
+    assert sc.G[:, 0].tolist() == list(range(7))
+    sc, G = _glyph_scorer(monkeypatch)              # rerank_eval's Namespace has no glyph_shuffle
+    assert sc.G[:, 0].tolist() == list(range(7))
+
+
+def test_glyph_shuffle_refuses_a_trained_vision_tail():
+    with pytest.raises(SystemExit):
+        tr.GlyphScorer(Namespace(model="stub", init=None, max_len=64, glyph_shuffle=True, vision_layers=4), [], "cpu")
+
+
+def test_glyph_tail_checkpointing_matches_the_plain_tail():
+    from transformers import SiglipVisionConfig, SiglipVisionModel
+    cfg = SiglipVisionConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=3, num_attention_heads=2,
+                             image_size=32, patch_size=16)
+    torch.manual_seed(0)
+    m = SiglipVisionModel(cfg)
+    vision = getattr(m, "vision_model", m)      # nested in transformers 4, flat in 5
+    h = torch.randn(3, 4, 16)
+    outs, grads = [], []
+    for ckpt in (False, True):
+        tail = tr.GlyphTail(vision, 2, ckpt=ckpt).train()
+        tail.zero_grad()
+        v = tail(h)
+        v.pow(2).sum().backward()
+        outs.append(v.detach())
+        grads.append(torch.cat([p.grad.flatten() for p in tail.parameters() if p.grad is not None]))
+    assert outs[0].shape == (3, 16)
+    assert torch.allclose(outs[0], outs[1], atol=1e-6)
+    assert torch.allclose(grads[0], grads[1], atol=1e-6)
