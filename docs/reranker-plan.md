@@ -603,3 +603,151 @@ vision tail run over cached block inputs reproduces the whole tower exactly (max
 0.0000 on the Mac in fp32). On the Mac's CPU, caching all glyphs' block inputs at batch 64
 held ~3 GB of activations and the memory watchdog paused the smoke test; the batch is 16 on
 CPU. `kaggle_session.py` now routes `GLY@` runs to train_rerank.py.
+
+### Results (run 2026-12-21/22, scored 2026-12-22)
+
+All six runs finished on Kaggle (none hit its cap; GLY@sb-img stopped at its 2 epochs with
+its last evaluation the best). Scored on full dev on the Mac (`rerank_round7_score.sh
+cheap`; `results/rerank/2026-12-22.md`).
+
+**Validation on Kaggle** (the same 1,000 pool val lists for every run; the first stage has
+0.633 there):
+
+| arm | base | best | at | train min |
+|---|---:|---:|---|---:|
+| RR@mini-soft (session F) | 0.368 | 0.565 | 1.75 epochs | |
+| RR@mini-soft-gly | 0.365 | 0.570 | 2 epochs | 46 |
+| RR@mini-soft-glyshuf | 0.365 | 0.568 | 2 epochs | 45 |
+| GLY@sb | 0.384 | 0.599 | 4.75 of 5 epochs (flat from 3) | 11 |
+| GLY@sb-img | 0.384 | 0.614 | 2 of 2 epochs (still rising) | 83 |
+| GLY@sb-vlm | 0.384 | 0.529 | 4.5 of 8 epochs | 6 |
+| GLY@so | 0.421 | 0.616 | 4.75 of 5 epochs (flat from 4) | 45 |
+
+**Silver dev, all 3,230 tasks** (gold + g1–g6; the first stage 0.661 / hit@1 0.782):
+
+| method | alone nDCG@5 | judged@1 | two-way `~bcv` | Δ vs first [95%] | three-way `~bcv3` (+ mini-soft) | Δ vs mini-soft's `~bcv` [95%] | hit@1 w / l | CPU ms / GB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RR@mini-soft | 0.590 | 0.943 | 0.678 | +0.017 [+0.014, +0.021] | — | — | | 472 / 1.1 |
+| RR@mini-soft-gly | 0.592 | 0.938 | 0.679 | +0.018 | 0.679 | +0.001 [−0.000, +0.002] | 31 / 26 | 592 / 1.1 |
+| RR@mini-soft-glyshuf | 0.591 | 0.941 | 0.679 | +0.018 | 0.679 | +0.001 [−0.000, +0.003] | 34 / 20 | |
+| GLY0@sb (zero-shot) | 0.437 | 0.887 | 0.663 | +0.002 | 0.678 | +0.000 [−0.001, +0.001] | 32 / 21 | |
+| GLY@sb | 0.608 | 0.936 | 0.684 | +0.023 | 0.689 | +0.011 [+0.008, +0.015] | 141 / 91 | 43 / 1.2 |
+| GLY@sb-img | 0.628 | 0.949 | 0.685 | +0.024 | 0.691 | +0.012 [+0.009, +0.015] | 129 / 78 | ≈ GLY@sb |
+| GLY@sb-vlm | 0.588 | 0.931 | 0.677 | +0.016 | 0.686 | +0.008 [+0.005, +0.011] | 110 / 66 | ≈ GLY@sb |
+| **GLY@so** | 0.627 | 0.940 | **0.690** | +0.029 [+0.025, +0.033] | **0.695** | **+0.017 [+0.014, +0.020]** | 144 / 85 | 230 / 2.4 |
+
+For scale: on the 1k subset bge-soft blends to 0.688 and qwen-soft to 0.687 (§11), at 4.3 s
+and 10 s per task.
+
+Paired, per eval set (`silver_paired.py`):
+
+| A vs B | Δ nDCG@5 [95%] | Personal | Realistic | hit@1 A / B only |
+|---|---:|---:|---:|---:|
+| GLY@so + mini-soft (`~bcv3`) vs mini-soft (`~bcv`) | +0.017 [+0.014, +0.020] | +0.011 [+0.007, +0.016] | +0.015 [+0.005, +0.025] | 144 / 85 |
+| GLY@so `~bcv` vs mini-soft `~bcv` (a swap) | +0.012 [+0.008, +0.016] | +0.008 [+0.002, +0.014] | +0.007 [−0.005, +0.019] | 168 / 133 |
+| GLY@so vs mini-soft, alone | +0.037 [+0.029, +0.045] | +0.029 [+0.017, +0.040] | +0.013 [−0.012, +0.038] | 468 / 364 |
+| mini-soft-gly vs glyshuf, alone | +0.001 [−0.001, +0.003] | +0.000 | +0.000 | 64 / 51 |
+| mini-soft-gly vs glyshuf, `~bcv` | −0.001 [−0.002, +0.001] | −0.001 | +0.002 | 18 / 28 |
+
+### What it shows
+
+- **The glyph helps, through its own tower.** By §12's rule, every trained GLY arm adds to the
+  deployed blend with its interval above 0. GLY@so adds +0.017 nDCG@5 (hit@1 144 / 85), on
+  Personal and Realistic both. That is three times the margin by which bge-soft or Qwen beat
+  mini-soft (+0.006 / +0.007), and it costs 230 ms. GLY@so on its own, blended with the first
+  stage, beats every text reranker's blend, the big ones on the subset included. Alone it reorders
+  the top 20 better than any text cross-encoder (0.627 against mini-soft's 0.590 and
+  bge-soft's 0.647 on the subset). It does this with no description at all: a task's text
+  against a frozen picture vector. A text CE and the glyph tower see different things, and
+  that is why the three-way blend gains where adding a second text CE did not (§8).
+- **Picture tokens add nothing, and the reason is not that they were ignored.** gly = glyshuf
+  = mini-soft, alone and blended. The projector did not stay at its zero start. Its output
+  per token has a norm of 5.3 (gly) and 11.1 (glyshuf), against 2.2 for an mMiniLM word
+  embedding. Its per-icon part (the output minus its mean over icons) has a norm of 1.9 and
+  1.5, about one word embedding. So both arms feed the CE a distinct vector per icon, and a
+  shuffled glyph is just as distinct. Whatever the CE drew from the tokens, an icon's
+  identity serves it as well as its picture. A 118M text CE that already reads a description
+  of the glyph gets nothing new from a compressed SigLIP vector of it. The same vector,
+  matched by SigLIP's own text tower, does carry it.
+- **Size and the image side.** so400m over base: +0.006 in the blend, +0.019 alone. Training
+  the last 4 vision blocks: +0.001 in the blend, +0.020 alone, at 2 epochs and still rising.
+  The VLM lists alone (16.7k rows) teach less than the full pool (32.7k), 0.588 vs 0.608.
+  At equal row counts it is unknown which labels carry the glyph better.
+- **Zero-shot is not the test, again.** GLY0@sb added nothing (+0.000); trained, +0.011. The
+  same as mMiniLM (§8).
+- **Is it the glyph or the icon's identity?** The picture-token result raises the question
+  for GLY too. With frozen glyph vectors, a text tower could in principle learn to point at
+  2,862 nearly orthogonal vectors as class labels. The control is GLY@sb with shuffled glyph
+  vectors (the derangement the CE control used). Zero-shot SigLIP's 0.437 says the vectors
+  carry meaning, but only the control can say how much of the trained gain is the picture.
+
+## 13. The learned blend (§10 item 3b, built and run 2026-12-22)
+
+`scripts/learned_blend.py`, Mac CPU, seconds to minutes per variant. Every candidate in the
+first stage's top 20 gets a row of scalars:
+- the first stage's own: z(fused), z(title view), z(parent view), the raw fused cosine and
+  its gap to the top-1, rank, which view won and by how much, whether the task has a
+  parent, and the full-catalog confidence (max − mean) / std;
+- the icon's usefulness prior;
+- each reranker's z-score within the list.
+
+A per-candidate scorer turns the row into a score: linear, or an MLP (2 × 32, GELU, dropout
+0.1). It is trained with ListNet against the silver grades, full-batch AdamW, the step count
+set on an inner 15% split, and 5 seeds averaged. It is cross-fitted on the same dev halves
+as `sweep`/`sweep3`, so every number is held out and comparable with `~bcv` / `~bcv3`.
+Stored as `LB@<variant>.v2+pfuse-max~cf`; report `results/rerank/2026-12-22-lblend.md`.
+
+| variant | features | n | nDCG@5 | hit@1 | Δ vs mini-soft `~bcv` (deployed) [95%] | Δ vs GLY@so `~bcv3` [95%] |
+|---|---|---:|---:|---:|---:|---:|
+| lin2 | z(fused), mini-soft | 3230 | 0.679 | 0.813 | +0.000 [−0.000, +0.001] | |
+| mlp-first | first-stage features + prior | 3230 | 0.663 | 0.785 | −0.016 (vs first: +0.002) | |
+| lin3-so | z(fused), mini-soft, GLY@so | 3230 | 0.696 | 0.832 | +0.018 [+0.015, +0.021] | +0.001 [−0.000, +0.002] |
+| mlp-so | first-stage + prior + mini-soft + GLY@so | 3230 | 0.698 | 0.833 | +0.020 [+0.017, +0.024] | +0.003 [+0.001, +0.005] |
+| lin-all-so | z(fused) + all 9 full-dev rerankers | 3230 | 0.699 | 0.838 | +0.021 [+0.017, +0.025] | +0.004 [+0.001, +0.006] |
+| **mlp-all-so** | first-stage + prior + all 9 | 3230 | **0.702** | 0.833 | **+0.024 [+0.020, +0.028]** | +0.007 [+0.004, +0.010] |
+| lin-sub1k-so | z(fused), mini-soft, GLY@so, bge-soft, qwen-soft | 1000 | 0.710 | 0.844 | +0.029 [+0.022, +0.036] | +0.013 [+0.008, +0.019] |
+| mlp-sub1k-so | first-stage + prior + those 5 | 1000 | 0.708 | 0.848 | +0.027 [+0.019, +0.035] | +0.011 [+0.005, +0.018] |
+
+judged@1 stays at 0.988–0.992 for every variant (0.991 for the first stage), so the learned
+blends do not climb by picking icons the judge never saw.
+
+### What it shows
+
+- **The grid search left nothing on the table.** A learned linear blend lands exactly where
+  the grid did: lin2 vs `~bcv` +0.0004, lin3-so vs `~bcv3` +0.0009. This is also the
+  pipeline's check. Its weights (standardized): first stage 0.32, GLY@so 0.26, mini-soft
+  0.17.
+- **Nonlinearity adds little.** The MLP over the same inputs adds +0.002 (mlp-so vs lin3-so),
+  and +0.003 when all rerankers are in. The first stage's own features reorder nothing alone
+  (mlp-first +0.002 over the first stage): its rank, view agreement, confidence and the
+  icon prior carry no signal that its cosine does not. That answers 3(b)'s question for
+  this data: a linear z-score blend is the right deployable form.
+- **Stacking text rerankers now pays, because the glyph is there.** In §8 a second text CE
+  added nothing over the first. With GLY@so in the blend, the linear stack of every
+  full-dev reranker adds +0.004 over the three-way blend. On the 1k subset, bge-soft and
+  qwen-soft add +0.013 (lin-sub1k-so: Qwen's weight 0.21, as large as GLY@so's). The
+  ceiling on this subset is 0.710 against the deployed 0.681, but at ~15 s per task and up
+  to 9 GB with all three loaded (Qwen + bge + GLY@so), well beyond the agenda's budget.
+- **The deployable gain is the GLY tower.** first + mini-soft + GLY@so (3 weights, linear) =
+  0.696, +0.018 over what the agenda runs, for +230 ms and +2.4 GB (fp32; GLY@sb: +0.011 for
+  43 ms and 1.2 GB). Most of the learned blend's gain is that one model.
+- **A caveat on reading permutation importance.** In the MLPs the first stage's z(fused)
+  scores ~0: shuffling one of six near-copies of the same cosine (z(fused), z(title),
+  z(parent), raw fused, gap to top-1, rank) leaves the others to carry it. The linear
+  weights tell the truer story (first stage 0.32). Correlated features hide each other from
+  this measure.
+
+### Next
+
+1. **The GLY shuffle control** (Kaggle, ~15 min on one T4): GLY@sb with the glyph vectors
+   deranged across icons, as the picture-token control was. If it matches GLY@sb, the gain
+   is icon identity learned from the training lists, not the picture. That must be settled
+   before the glyph tower goes into the agenda.
+2. **If the control fails** (the shuffled run is clearly worse): a format-3 bundle. The first
+   stage + mini-soft + GLY@so (or GLY@sb if memory decides), blended linearly with weights
+   fitted on all of dev (`rerank_eval.py deploy` grows a third input), and the gate refitted.
+   The GLY text tower exports to ONNX. Its icon side is a fixed matrix of glyph vectors
+   shipped in the bundle, so no image tower runs in the agenda.
+3. **The glyph tower, pushed** (one Kaggle session): so400m with the last vision blocks
+   trained, for more epochs (sb-img was still rising). Image-side training added +0.020 alone
+   but only +0.001 in the blend, so this is for learning more than for the agenda.
