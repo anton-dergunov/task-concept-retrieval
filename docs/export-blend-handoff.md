@@ -9,6 +9,10 @@
 > **2026-12-21:** session H2's Qwen reranker (reranker-plan.md §11) ties bge-soft in the blend
 > (+0.006 nDCG@5 over mini-soft on the 1k subset, no hit@1 gain) at 10 s and 4.7 GB per task.
 > mini-soft stays; nothing in the bundle changes.
+>
+> **2026-12-23:** finished. The format-2 bundle has been in the agenda's `icons/task-matcher/` since
+> 2026-12-20, with its Hugging Face files pinned. The next bundle replaces mini-soft with
+> GLY@sb-tkd: deployment.md "Format 3".
 
 For a fresh session. Background: [reranker-plan.md](reranker-plan.md) §8–10;
 the export so far: [deployment.md](deployment.md).

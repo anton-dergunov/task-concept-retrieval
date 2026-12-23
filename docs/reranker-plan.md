@@ -1070,3 +1070,180 @@ the tokenizer's pad id (0); SigLIP 2's config names another one (1, the end toke
 teacher's text vectors are computed once per session and shared by the three distilled arms. On the Mac,
 a smoke run of GLY@sb-img-li needs `--checkpointing true --max-steps 3` and a process of its own:
 without checkpointing its training step passes 6 GB and the memory watchdog pauses it.
+
+### Results (run and scored 2026-12-23)
+
+All ten runs finished on Kaggle, none at its cap. Scored on full dev on the Mac
+(`rerank_round7_score.sh cheap`; `results/rerank/2026-12-23.md`); paired numbers from
+`silver_paired.py`.
+
+**Validation on Kaggle** (the same 1,000 pool val lists; the first stage has 0.633 there;
+earlier runs for reference):
+
+| arm | base | best | at | train min | peak GB |
+|---|---:|---:|---|---:|---:|
+| GLY@so-img (J) | 0.421 | 0.651 | 2.98 of 3 epochs | 361 | 12.9 |
+| GLY@sb (I) | 0.384 | 0.599 | 4.75 of 5 | 11 | 3.6 |
+| GLY@sb-tv | 0.452 | 0.631 | 5 of 5 | 11 | 3.6 |
+| GLY@sb-tkd | 0.452 | 0.640 | 3.75 (stopped at 4.75) | 18 | 4.0 |
+| GLY@e5s-tkd | 0.478 | 0.635 | 4.75 of 5 | 8 | 1.5 |
+| GLY@head-tkd | 0.480 | 0.641 | 3.75 (stopped at 4.75) | 2 | 2.6 |
+| GLY@sb-li | 0.381 | 0.601 | 5 of 5 | 13 | 4.4 |
+| GLY@sb-li1 (control) | 0.383 | 0.599 | 5 of 5 | 12 | 2.9 |
+| GLY@sb-li4 | 0.382 | 0.602 | 5 of 5 | 12 | 3.0 |
+| GLY@sb-lo | 0.242 | 0.563 | 5 of 5 | 13 | 4.4 |
+| GLY@sb-img (I) | 0.384 | 0.614 | 2 of 2 | 83 | 9.9 |
+| GLY@sb-img-li | 0.381 | 0.613 | 2 of 2 | 94 | 9.8 |
+| GLY@so (I) | 0.421 | 0.616 | 4.75 of 5 | 45 | 10.4 |
+| GLY@so-li | 0.420 | 0.621 | 5 of 5 | 50 | 12.5 |
+
+**Silver dev, all 3,230 tasks** (gold + g1–g6; the first stage 0.661 / hit@1 0.782; mini-soft's
+two-way blend, what the agenda runs, 0.678):
+
+| method | alone nDCG@5 | judged@1 | two-way `~bcv` | hit@1 | Δ vs first | three-way `~bcv3` (+ mini-soft) | Δ vs mini-soft's `~bcv` [95%] | hit@1 w / l |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| GLY@so-img (J) | 0.664 | 0.965 | 0.697 | 0.829 | +0.036 | 0.700 | +0.021 [+0.018, +0.025] | 193 / 106 |
+| GLY@sb-tv | 0.636 | 0.952 | 0.689 | 0.821 | +0.028 | 0.693 | +0.014 [+0.011, +0.018] | 139 / 89 |
+| **GLY@sb-tkd** | 0.655 | 0.964 | **0.694** | 0.829 | +0.033 | 0.697 | +0.019 [+0.015, +0.022] | 152 / 77 |
+| GLY@e5s-tkd | 0.650 | 0.976 | 0.689 | 0.821 | +0.028 | 0.693 | +0.014 [+0.011, +0.018] | 147 / 80 |
+| GLY@head-tkd | 0.651 | 0.965 | 0.684 | 0.817 | +0.023 | 0.689 | +0.010 [+0.007, +0.013] | 114 / 81 |
+| GLY@sb-li | 0.608 | 0.935 | 0.684 | 0.812 | +0.023 | 0.690 | +0.011 [+0.008, +0.014] | 123 / 82 |
+| GLY@sb-li1 | 0.610 | 0.936 | 0.683 | 0.811 | +0.022 | 0.690 | +0.011 [+0.008, +0.015] | 132 / 98 |
+| GLY@sb-li4 | 0.613 | 0.939 | 0.685 | 0.814 | +0.024 | 0.690 | +0.011 [+0.008, +0.015] | 146 / 94 |
+| GLY@sb-lo | 0.557 | 0.915 | 0.675 | 0.804 | +0.014 | 0.683 | +0.005 [+0.003, +0.008] | 91 / 63 |
+| GLY@sb-img-li | 0.628 | 0.947 | 0.685 | 0.815 | +0.024 | 0.692 | +0.013 [+0.010, +0.017] | 138 / 88 |
+| GLY@so-li | 0.628 | 0.942 | 0.690 | 0.821 | +0.029 | 0.695 | +0.017 [+0.014, +0.020] | 155 / 89 |
+
+**Track 1, paired per eval set:**
+
+| A vs B | view | Δ nDCG@5 [95%] | Personal | Realistic | hit@1 A / B only |
+|---|---|---:|---:|---:|---:|
+| sb-tv vs sb (**better glyph vectors**) | alone | +0.028 [+0.022, +0.033] | +0.028 | +0.035 | 336 / 247 |
+| | `~bcv` | +0.005 [+0.002, +0.008] | +0.005 | +0.007 | 119 / 104 |
+| sb-tkd vs sb-tv (**distillation**) | alone | +0.019 [+0.015, +0.023] | +0.019 | +0.020 | 266 / 130 |
+| | `~bcv` | +0.005 [+0.002, +0.008] | +0.001 | +0.005 | 101 / 74 |
+| sb-tkd vs so-img (**what is still lost**) | alone | −0.009 [−0.013, −0.004] | −0.010 | −0.004 | 192 / 191 |
+| | `~bcv` | **−0.004 [−0.007, −0.000]** | −0.004 | −0.006 | 96 / 96 |
+| | `~bcv3` | −0.003 [−0.005, +0.000] | +0.001 | −0.004 | 92 / 104 |
+| sb-tv vs so-img | `~bcv` | −0.009 [−0.012, −0.005] | −0.005 | −0.010 | 85 / 112 |
+| e5s-tkd vs so-img | `~bcv` | −0.008 [−0.012, −0.005] | −0.004 | −0.007 | 98 / 124 |
+| head-tkd vs so-img | `~bcv` | −0.013 [−0.017, −0.010] | −0.003 | −0.027 | 105 / 146 |
+| e5s-tkd vs sb-tkd | `~bcv` | −0.005 [−0.008, −0.002] | +0.001 | −0.001 | 104 / 130 |
+| head-tkd vs sb-tkd | alone | −0.004 [−0.010, +0.002] | +0.015 [+0.006, +0.025] | −0.036 [−0.055, −0.018] | 247 / 277 |
+| | `~bcv` | −0.010 [−0.014, −0.006] | +0.001 | −0.021 [−0.034, −0.010] | 112 / 153 |
+| sb-tkd `~bcv` vs mini-soft `~bcv` (**a swap**) | | **+0.015 [+0.011, +0.020]** | +0.006 [−0.001, +0.012] | +0.015 [+0.003, +0.028] | 203 / 140 |
+| sb-tkd `~bcv3` vs sb-tkd `~bcv` (**what mini-soft adds**) | | +0.003 [+0.001, +0.005] | +0.005 [+0.002, +0.009] | +0.006 [−0.000, +0.013] | 77 / 65 |
+
+**Track 2, paired per eval set:**
+
+| A vs B | view | Δ nDCG@5 [95%] | Personal | Realistic | hit@1 A / B only |
+|---|---|---:|---:|---:|---:|
+| sb-li vs sb-li1 (**patches, frozen**) | alone | **−0.002 [−0.004, +0.000]** | −0.003 | −0.000 | 82 / 89 |
+| | `~bcv` | +0.001 [−0.001, +0.002] | −0.002 | +0.004 | 34 / 30 |
+| | `~bcv3` | −0.000 [−0.002, +0.002] | +0.002 | −0.003 | 48 / 41 |
+| sb-img-li vs sb-img (**patches, trained**) | alone | **+0.000 [−0.002, +0.002]** | −0.001 | −0.001 | 66 / 65 |
+| | `~bcv` | +0.000 [−0.001, +0.002] | +0.000 | −0.001 | 21 / 29 |
+| | `~bcv3` | +0.001 [−0.000, +0.002] | +0.001 | −0.001 | 19 / 20 |
+| so-li vs so | alone | +0.001 [−0.000, +0.003] | +0.003 | +0.001 | 52 / 43 |
+| | `~bcv3` | −0.000 [−0.001, +0.001] | −0.001 | −0.002 | 24 / 17 |
+| sb-li vs sb | alone | +0.001 [−0.001, +0.003] | +0.001 | +0.000 | 67 / 70 |
+| sb-li1 vs sb (**token vectors**) | alone | +0.003 [+0.000, +0.005] | +0.004 | +0.001 | 94 / 90 |
+| sb-li4 vs sb-li (**smaller index**) | alone | +0.005 [+0.002, +0.007] | +0.005 | +0.001 | 118 / 93 |
+| | `~bcv3` | +0.000 [−0.002, +0.002] | −0.003 | +0.005 | 45 / 34 |
+| sb-lo vs sb-li (**no pooled cosine**) | alone | −0.051 [−0.058, −0.044] | −0.026 | −0.072 | 307 / 477 |
+
+CPU latency per task (PyTorch fp32, 4 threads, 10 tasks): sb-tkd 39 ms and 1.1 GB, e5s-tkd
+11 ms and 1.0 GB, sb-li 38 ms and 1.6 GB, against 230 ms and 2.4 GB for so400m's text tower
+and 470 ms and 1.1 GB for mini-soft. head-tkd takes 0.5 ms and 0.55 GB, on top of the first
+stage's own encoding, which this does not count.
+
+### What it shows
+
+**Track 1: a cheap tower is enough.**
+
+- **GLY@sb-tkd passes the rule, the others do not.** Two-way it has 0.694 against so-img's
+  0.697: −0.004, inside the 0.005 allowed. The interval, [−0.007, −0.000], reaches past
+  0.005, so a loss a little over the bar is not excluded. hit@1 is even (96 / 96). It runs in
+  39 ms instead of 230 and in half the memory. sb-tv (−0.009), e5s-tkd (−0.008) and head-tkd
+  (−0.013) miss the bar.
+- **Most of so400m's advantage was in the glyph vectors, not in its text tower.** The same
+  base tower gains +0.028 alone when it aims at so-img's vectors, and another +0.019 when
+  so-img's text tower also teaches it. That closes 0.047 of the 0.056 between GLY@sb and
+  so-img. In the blend each step is worth +0.005.
+- **"Distillation" here is two things at once:** the teacher's soft targets, and 40,000
+  unlabelled texts that sb-tv never saw. This session does not separate them.
+- **SigLIP's own text pretraining matters little.** e5-small, less than half the size, comes
+  within 0.005 of sb-tkd in the blend, and level with it on Personal and Realistic. Size and
+  pretraining differ together here, so even that small gap is not all SigLIP's.
+- **The free head passes its own rule** by a wide margin: +0.023 [+0.019, +0.027] over the
+  first stage, where +0.005 was asked. A 3.4M-parameter head on a vector the agenda already
+  computes beats mini-soft's blend by +0.005 [+0.002, +0.009]. The set models failed on
+  the same frozen vectors (§8), so those vectors did hold more; the target, a glyph space
+  taught by another model, is what differs most. The head's weakness is Realistic: −0.021
+  against sb-tkd in the blend. On Personal the two are level.
+
+**Track 2: patches do not matter.**
+
+- **Both halves of the rule fail.** Neither frozen patches (sb-li vs its one-vector control,
+  −0.002) nor trained ones (sb-img-li vs sb-img, +0.000) add anything, and no blend moves by
+  more than 0.001. so400m says the same (+0.001). So there is no session for so400m with
+  trained patches. sb-li4's +0.005 over sb-li alone is the only positive interval. It is +0.003
+  over the control, the size of the seed gap, and nothing in the three-way blend.
+- **The models learnt to ignore the patch term.** `scripts/patch_heatmaps.py stats`, over all
+  315 Realistic dev tasks and their 20 candidates (`results/rerank/heatmaps/stats.json`):
+
+  | arm | patch term's spread within a list (std) | pooled term's | best patch on ink | on or beside ink | top 5 of 256 positions hold |
+  |---|---:|---:|---:|---:|---:|
+  | sb-li | 0.091 | 0.674 | 10.3% | 12.6% | 78% |
+  | sb-img-li | 0.005 | 0.628 | 0.1% | 1.3% | 99.5% |
+  | so-li | 0.061 | 0.735 | 0.0% | 0.0% | 100% |
+  | sb-lo | 0.453 | — | 1.8% | 5.0% | 85% |
+  | if patches were picked at random | | | 25.7% | 48.7% | 2% |
+
+- **The tokens look at blank background, at the same few places for every glyph.** Five
+  fixed positions hold 78% to 100% of the best patches, nearly always where the glyph is not. sb-lo is the telling case: it has only MaxSim to rank with, it reaches 0.557,
+  and it does so from blank patches. So those patches must carry information about the whole
+  glyph. That fits what Darcet et al. report (*Vision Transformers Need Registers*,
+  arXiv 2309.16588): ViTs, text-supervised ones included, turn some patches in uniform
+  background into stores of global information. MaxSim then reads a second pooled vector, and
+  GLY already has a better one.
+- **That explanation was not tested.** A test would be a tower with registers, or MaxSim
+  restricted to patches with ink. Neither looks worth a session for the agenda: icons are one
+  simple shape on white, and what a task needs from them is the shape's meaning.
+
+One seed per arm throughout; the seed gap (§14) is the only yardstick for that.
+
+### The heatmaps
+
+`scripts/patch_heatmaps.py draw` → `results/rerank/heatmaps/` (PNG and SVG; public task text
+only). Each map is one token's cosine with the glyph's 16 × 16 patches, the outline is the glyph,
+and the dot is the patch that MaxSim keeps.
+
+![Four tasks, GLY@sb-li](../results/rerank/heatmaps/sb-li-examples.png)
+
+*GLY@sb-li on four Realistic tasks, each with its first-stage top icon. The tasks were not
+picked by hand: they are the first four in a hash order that are English, 3 to 8 tokens long,
+with a top icon graded 3 and four different icons. The dots repeat the same positions from glyph to glyph, mostly on
+blank background, and several words share one map.*
+
+![One task, three models](../results/rerank/heatmaps/three-models.png)
+
+*The first of those tasks in three models. Training the last four vision blocks makes the words'
+maps more alike, not less. With MaxSim alone, every word takes one patch at the right edge.*
+
+Two checks behind them. The maps add up to the models' cached scores to within 3e-5. And the
+patches are where they are drawn: on ten held-out glyphs, one linear map from the frozen image
+tower's states reproduces sb-li's stored patches with cosine 1.000, but at most 0.28 when the
+grid is flipped or transposed. The glyphs must be the 256 px renders of `glyph_png`, which the
+towers saw. `data/icons/` draws them up to three patches lower.
+
+### Next
+
+1. **The format-3 bundle: first stage + GLY@sb-tkd, two-way, without mini-soft** (chosen
+   2026-12-23; the spec is in [deployment.md](deployment.md) "Format 3"). Against what the agenda
+   runs it is +0.015 nDCG@5, hit@1 0.829 against 0.810, and it replaces the cross-encoder's
+   470 ms (1.4–2.5 s in the bundle) with 39 ms. Keeping mini-soft as well would add +0.003 for all
+   of that time and memory. The free head is the fallback if memory decides.
+2. **More glyph towers are not the way on.** An in-sample probe with fixed weights: sb-tkd 0.694;
+   averaged with the head 0.695, with e5s-tkd 0.695, with so-img 0.699. Every GLY arm of
+   sessions I to L with the right pictures ends between 0.683 and 0.700 three-way, while a perfect order of the same 20 icons would score 0.917 (§15).

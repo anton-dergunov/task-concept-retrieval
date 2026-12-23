@@ -1,5 +1,9 @@
 # Next Kaggle session: round 7, session L (prepared 2026-12-23)
 
+> **Done 2026-12-23: run, fetched and scored.** Results: [reranker-plan.md](reranker-plan.md) §16.
+> No next session is planned: glyph patches add nothing, so so400m with trained patches is off.
+> This file stays until a new session replaces it.
+
 The standing rules (settings, the bucket, persistence, limits, how a session ends itself)
 are in [f1-kaggle-run.md](f1-kaggle-run.md); this file holds only what this session runs.
 It is replaced for each new session; earlier versions are in git.

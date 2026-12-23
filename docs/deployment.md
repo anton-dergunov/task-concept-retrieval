@@ -85,9 +85,9 @@ e.g. a small cross-encoder reranking the top-k (fine-tuning-plan.md "Two stages"
 ### Built for the agenda (2026-12-19): format 2
 
 **F1@all-large-para-all3k-vkd2 + RR@mini-soft**, bundle tag `F1RR-d5c3a3b74ded` (8.5 MB; the
-encoder fp16 ONNX 1.1 GB, the cross-encoder fp16 ONNX 236 MB; "Format 2" below). It waits
-for the Hugging Face upload before it goes into `icons/task-matcher/`
-(export-blend-handoff.md). Silver dev (3,230 tasks, gold + g1–g6): nDCG@5 0.679, hit@1 0.812,
+encoder fp16 ONNX 1.1 GB, the cross-encoder fp16 ONNX 236 MB; "Format 2" below). It has been in
+the agenda's `icons/task-matcher/` since 2026-12-20, with its models pinned on Hugging Face. Its
+successor is chosen but not built ("Format 3" below). Silver dev (3,230 tasks, gold + g1–g6): nDCG@5 0.679, hit@1 0.812,
 against 0.612 / 0.714 for the bundle it replaces. Checks on the Mac, under `nice` and load
 7–19:
 
@@ -230,6 +230,51 @@ bundle's candidate lists are exactly the evaluated ones.
 throughout: constant folding stores the transposed Linear weights as fp32, the layers after
 them compute in fp32, and the file is 1.7 GB. onnxruntime's fp16 converter then makes every
 float tensor fp16, as it did for the fp32 trace (1.1 GB). Peak memory ~3.7 GB.
+
+## Format 3 (chosen 2026-12-23, not built): a glyph tower instead of the cross-encoder
+
+**First stage + GLY@sb-tkd over its top 20, two-way; RR@mini-soft is dropped.** Why:
+reranker-plan.md §16. On silver dev (held-out blend weights):
+
+| | nDCG@5 | hit@1 | second stage per task (PyTorch, CPU) |
+|---|---:|---:|---:|
+| format 2: + RR@mini-soft | 0.678 | 0.810 | 470 ms (1.4–2.5 s as ONNX) |
+| **format 3: + GLY@sb-tkd** | **0.694** | **0.829** | 39 ms, 1.1 GB |
+| + both | 0.697 | 0.833 | both |
+| + GLY@so-img | 0.697 | 0.829 | 230 ms, 2.4 GB |
+| + GLY@head-tkd (the fallback if memory decides) | 0.684 | 0.817 | 0.5 ms |
+
+What the second stage computes, from `.cache/models/GLY-sb-tkd` (`GlyphScorer` in
+`scripts/train_rerank.py` is the reference):
+
+1. **Text.** The parent view when the task has a parent, else the title, as for the
+   cross-encoder, then **lowercased**. No "query: " prefix.
+2. **Tokens.** The run's own `tokenizer.json`, cut and padded to exactly 64 tokens with pad id 0.
+   The model takes **no attention mask**. This is the opposite of the e5 encoder's rule, and a
+   runner that skips the padding will give wrong vectors without an error.
+3. **Text tower.** SigLIP 2 base's text model with `text_delta.pt` loaded over it, its pooled
+   output, then the 768 → 1152 map (`proj` in `extra.pt`), then L2-normalize. Export the tower
+   and the map as one ONNX graph. By parameter count (282M) it is ~0.56 GB in fp16, 0.39 GB of
+   that the 256k-token embedding table. Keeping only the tokens that the tasks' languages use
+   would shrink it, at a cost to the many-languages goal.
+4. **Glyphs.** `glyph_vectors.npz`, 2,862 × 1152, already normalized (6.6 MB in fp16), put in
+   `names.txt` order. No image tower ships.
+5. **Blend.** `w · z(text @ glyphs) + (1 − w) · z(first stage)` within the 20. The learnt scale
+   drops out of the z-score. `w` is 0.55 on all of dev (the held-out halves chose 0.60 and 0.55).
+
+Still to do, in order:
+
+- `rerank_eval.py deploy` accepts cross-encoders only: let it take a GLY run, refit `w` and the
+  gate (`first_z` was the best signal for format 2; `ce_top` needs a counterpart or goes).
+- `tcr/bundle.py` and `scripts/export_bundle.py`: the ONNX export, `BLEND_FORMAT` 3 and its
+  in-repo matcher. `docs.jsonl` is no longer needed.
+- agentic-org-planner's `scripts/org_task_icon_matcher.py`: a format-3 matcher beside
+  `BlendMatcher`. The manifest keeps `query.inputs`, so Emacs should need no change.
+- Checks, as for format 2: ONNX against PyTorch pair scores, the bundle against the stored
+  ranking, the runner against the in-repo matcher, silver unchanged at fp16, time and memory of
+  the runner for one task.
+- The author's Hugging Face upload, then a re-export with `--revision`. The new tag makes the agenda
+  match every task again.
 
 ## Publishing the encoder (Hugging Face)
 
