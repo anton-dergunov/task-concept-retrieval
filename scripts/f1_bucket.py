@@ -197,13 +197,14 @@ def fetch(tag: str, keep: bool, do_import: bool) -> None:
 
 
 def put_model(run: str) -> None:
-    """Upload a finished checkpoint (.cache/models/<run>: config, weights, tokenizer,
-    icon_matrix.npz) as f1/models/<run>.tar.zst, which a session pulls with ks.get_model;
+    """Upload a finished checkpoint (.cache/models/<run>: an F1 run's config, weights, tokenizer
+    and icon_matrix.npz, or a GLY run's glyph.json, text_delta.pt and glyph_vectors.npz) as f1/models/<run>.tar.zst, which a session pulls with ks.get_model;
     the lifecycle rule deletes it after LIFECYCLE_DAYS days."""
     pin = gcp.verify()
     src = ROOT / ".cache" / "models" / run
-    if not (src / "config.json").exists() or not (src / "icon_matrix.npz").exists():
-        sys.exit(f"{src}: no checkpoint with icon_matrix.npz")
+    if not any(all((src / f).exists() for f in fs) for fs in (
+            ("config.json", "icon_matrix.npz"), ("glyph.json", "text_delta.pt", "glyph_vectors.npz"))):
+        sys.exit(f"{src}: no F1 checkpoint (config.json, icon_matrix.npz) or GLY run (glyph.json, ...)")
     dst = gcp.check_gs(f"gs://{pin.bucket}/{PREFIX}models/{run}.tar.zst")
     with tempfile.TemporaryDirectory() as tmp:
         tar = Path(tmp) / f"{run}.tar.zst"

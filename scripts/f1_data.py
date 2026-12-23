@@ -36,7 +36,8 @@ text), unpacking to f1_data[_smoke]/ with
   kaggle_session.py  the notebook's helpers (setup, restore, run, finish; docs/f1-kaggle-run.md)
   glyphs/<name>.png  each icon's glyph, 256 px, black on white (public)
   i1/<model>.npz  those glyphs' SigLIP 2 vectors (i1_embed.py's output, from .cache/tcr/i1/;
-                  public): train_rerank.py's glyph arms read them instead of an image tower
+                  public): train_rerank.py's glyph arms read them instead of an image tower;
+                  gly-so-img.npz holds GLY@so-img's trained vectors (--glyph-from)
 No eval-set task or label is in it (asserted in tcr.finetune.build).
 """
 
@@ -243,6 +244,10 @@ def pack(out: Path) -> Path:
         if (I1_DIR / f"{short}.npz").exists():
             (out / "i1").mkdir(exist_ok=True)
             shutil.copy(I1_DIR / f"{short}.npz", out / "i1" / f"{short}.npz")
+    taught = finetune.MODELS_DIR / "GLY-so-img" / "glyph_vectors.npz"   # session L's fixed glyph space
+    if taught.exists():
+        (out / "i1").mkdir(exist_ok=True)
+        shutil.copy(taught, out / "i1" / "gly-so-img.npz")
     tar = finetune.OUT_DIR / f"{out.name}.tar.gz"
     with tarfile.open(tar, "w:gz") as t:
         t.add(out, arcname=out.name)

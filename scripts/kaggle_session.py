@@ -338,11 +338,17 @@ def _command(entry: str) -> str:
     return f"{sys.executable} {script} --data {DATA_DIR} --out {RUNS}{extra} {entry}"
 
 
+def _complete(d: Path) -> bool:
+    """An F1 checkpoint (a first stage, an encoder) or a GLY run (a distillation teacher)."""
+    return any(all((d / f).exists() for f in fs) for fs in (
+        ("config.json", "icon_matrix.npz"), ("glyph.json", "text_delta.pt", "glyph_vectors.npz")))
+
+
 def get_model(name: str) -> None:
     """A finished checkpoint (e.g. a first stage for train_rerank.py) from the bucket's
     f1/models/<name>.tar.zst into TMP/models/<name>, once per session."""
     d = MODELS / name
-    if (d / "config.json").exists():
+    if _complete(d):
         log(f"{name}: already in {MODELS}")
         return
     b = S["bucket"]
@@ -357,7 +363,7 @@ def get_model(name: str) -> None:
     log(f"{name}: downloaded {tar.stat().st_size / 1e9:.2f} GB in {time.time() - t:.0f} s")
     sh(f"zstd -dc '{tar}' | tar -xf - -C '{MODELS}'")
     tar.unlink()
-    assert (d / "config.json").exists() and (d / "icon_matrix.npz").exists(), f"{d}: incomplete checkpoint"
+    assert _complete(d), f"{d}: incomplete checkpoint"
     log(f"{name}: ready in {d} ({sorted(p.name for p in d.iterdir())})")
 
 

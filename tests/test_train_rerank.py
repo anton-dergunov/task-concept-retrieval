@@ -450,3 +450,204 @@ def test_glyph_tail_checkpointing_matches_the_plain_tail():
     assert outs[0].shape == (3, 16)
     assert torch.allclose(outs[0], outs[1], atol=1e-6)
     assert torch.allclose(grads[0], grads[1], atol=1e-6)
+
+
+# --- session L: other text sides, distillation, late interaction --------------------------------
+
+def test_maxsim_matches_brute_force_and_ignores_padding():
+    torch.manual_seed(0)
+    norm = torch.nn.functional.normalize
+    H, P = norm(torch.randn(3, 5, 8), dim=-1), norm(torch.randn(3, 6, 8), dim=-1)
+    M = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 0, 0, 0], [1, 0, 0, 0, 0]], dtype=torch.bool)
+    s = tr.maxsim(H, M, P)
+    for i in range(3):
+        n = int(M[i].sum())
+        want = sum(max(float(H[i, t] @ P[i, p]) for p in range(6)) for t in range(n)) / n
+        assert abs(float(s[i]) - want) < 1e-5
+    H2 = H.clone()
+    H2[1, 2:], H2[2, 1:] = 9.0, 9.0                # whatever stands in the padding
+    assert torch.allclose(tr.maxsim(H2, M, P), s)
+
+
+def test_pool_patches_averages_square_blocks():
+    h = torch.randn(2, 16, 3)
+    assert tr.pool_patches(h, 4) is h
+    assert torch.allclose(tr.pool_patches(h, 1)[:, 0], h.mean(1), atol=1e-6)
+    x = h.reshape(2, 4, 4, 3)
+    p = tr.pool_patches(h, 2)
+    assert torch.allclose(p[:, 1], x[:, 0:2, 2:4].mean((1, 2)), atol=1e-6)      # top right
+    assert torch.allclose(p[:, 2], x[:, 2:4, 0:2].mean((1, 2)), atol=1e-6)      # bottom left
+    with pytest.raises(ValueError):
+        tr.pool_patches(h, 3)
+
+
+def test_fit_map_orthogonal_keeps_cosines_and_ridge_recovers_a_map():
+    import numpy as np
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(60, 5)).astype(np.float32)
+    Q = np.linalg.qr(rng.normal(size=(8, 8)))[0][:5].astype(np.float32)          # 5-d into 8-d
+    Y = X @ Q
+    Y[3] = 0                                        # an icon without a vector is left out
+    W, fit = tr.fit_map(X, Y, orthogonal=True)
+    assert np.allclose(W @ W.T, np.eye(5), atol=1e-5) and np.allclose(W, Q, atol=1e-4) and fit > 0.999
+    W, fit = tr.fit_map(X, X @ rng.normal(size=(5, 8)).astype(np.float32), orthogonal=False, ridge=1e-8)
+    assert fit > 0.999
+    with pytest.raises(ValueError):
+        tr.fit_map(Y, X, orthogonal=True)
+
+
+def _bare_glyph(n=6, d=4):
+    sc = tr.GlyphScorer.__new__(tr.GlyphScorer)
+    sc.device, sc.amp, sc.tail, sc.li = "cpu", False, None, False
+    sc.G = torch.nn.functional.normalize(torch.randn(n, d), dim=-1)
+    sc.logit_scale = torch.nn.Parameter(torch.tensor(2.0))
+    sc.retries, sc.recent = 0, __import__("collections").deque(maxlen=200)
+    return sc
+
+
+def test_kd_loss_is_zero_for_the_teacher_itself_and_positive_otherwise():
+    torch.manual_seed(1)
+    sc = _bare_glyph()
+    sc.a = Namespace(kd_tau=0.25)
+    vec = {t: torch.nn.functional.normalize(torch.randn(4), dim=0) for t in "abc"}
+    sc.encode_text = lambda texts, amp: torch.stack([vec[t] for t in texts])
+    V = torch.stack([vec[t] for t in "abc"]).numpy()
+    sc.set_teacher(list("abc"), V, 2.0, sc.G.numpy())
+    sc(["a", "a", "b"], [0, 1, 2])
+    assert abs(float(sc.kd_loss(["c"]).detach())) < 1e-6
+    sc.set_teacher(list("abc"), V[::-1].copy(), 2.0, sc.G.numpy())
+    assert float(sc.kd_loss([]).detach()) > 1e-3
+    with pytest.raises(SystemExit):                 # a teacher in another glyph space
+        sc.set_teacher(list("abc"), V, 2.0, sc.G.numpy() + 0.1)
+
+
+class _Tok:
+    """Words -> ids, right-padded with 0; the end token is 1."""
+    pad_token_id = 0
+
+    def __call__(self, texts, padding=None, max_length=8, truncation=True, return_tensors="pt"):
+        ids = [[2 + sum(map(ord, w)) % 29 for w in t.split()][:max_length - 1] + [1] for t in texts]
+        L = max_length if padding == "max_length" else max(map(len, ids))
+        x = torch.tensor([i + [0] * (L - len(i)) for i in ids])
+        return __import__("transformers").BatchEncoding({"input_ids": x, "attention_mask": (x != 0).long()})
+
+    def save_pretrained(self, path):
+        pass
+
+
+def _tiny_siglip(monkeypatch):
+    """AutoModel / tokenizer / glyph files replaced by a tiny random SigLIP (32 px, 4 patches)."""
+    import numpy as np
+    import transformers
+    from transformers import SiglipConfig, SiglipModel
+    kw = dict(hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2)
+    torch.manual_seed(0)
+    full = SiglipModel(SiglipConfig(text_config=dict(vocab_size=40, max_position_embeddings=8, projection_size=16, **kw),
+                                    vision_config=dict(image_size=32, patch_size=16, **kw)))
+    full = full.eval()
+    state = {k: v.clone() for k, v in full.state_dict().items()}
+
+    def fresh(*a, **k):
+        full.load_state_dict(state)
+        return __import__("copy").deepcopy(full)
+
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained", staticmethod(fresh))
+    monkeypatch.setattr(tr, "siglip_text", lambda hf: getattr(fresh().text_model, "text_model", fresh().text_model))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", staticmethod(lambda *a, **k: _Tok()))
+    px = torch.randn(5, 3, 32, 32)
+    monkeypatch.setattr(tr, "glyph_images", lambda root, names: [int(n[1:]) for n in names])
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", staticmethod(
+        lambda *a, **k: lambda images, return_tensors: transformers.BatchEncoding({"pixel_values": px[images]})))
+    real = tr.glyph_vectors
+    G = np.random.default_rng(0).normal(size=(5, 16)).astype(np.float32)
+    G /= np.linalg.norm(G, axis=1, keepdims=True)
+    monkeypatch.setattr(tr, "glyph_vectors", lambda hf, names, dev, root=None, out=None, given="":
+                        real(hf, names, dev, root, out, given) if given else G.copy())
+    return [f"i{j}" for j in range(5)]
+
+
+def _gly_args(**kw):
+    base = {**tr.DEFAULTS, "model": "tiny", "init": None, "max_len": 8, "seed": 0, "models": "", "smoke": False}
+    return Namespace(**{**base, **kw})
+
+
+@pytest.mark.parametrize("kw", [dict(li=True, li_grid=2), dict(li=True, li_grid=1), dict(li=True, li_only=True, li_grid=2),
+                                dict(li=True, li_grid=2, vision_layers=1)])
+def test_late_interaction_run_saves_and_loads_with_the_same_scores(monkeypatch, tmp_path, kw):
+    names = _tiny_siglip(monkeypatch)
+    sc = tr.GlyphScorer(_gly_args(**kw), names, "cpu", root=tmp_path)
+    texts, icons = ["call mom", "call mom", "buy milk and eggs now"], [0, 3, 4]
+    s = sc(texts, icons)
+    s.sum().backward()
+    for k in ("li_t", "li_v"):
+        assert sc.extra[k].weight.grad.abs().sum() > 0
+    if kw.get("vision_layers"):
+        assert all(p.grad is not None for p in sc.tail.parameters())
+    if kw.get("li_only"):
+        assert sc.logit_scale.grad is None
+    sc.text.eval()
+    L = sc.score_lists([{"text": "call mom", "cands": [0, 3]}, {"text": texts[2], "cands": [4]}])
+    assert torch.allclose(torch.tensor([*L[0], *L[1]]), s.detach(), atol=2e-2)     # patches in fp16
+    sc.save(tmp_path / "best")
+    back = tr.GlyphScorer(_gly_args(init=str(tmp_path / "best")), names, "cpu", train=False)
+    back.text.eval()
+    with torch.no_grad():
+        assert torch.allclose(back(texts, icons), s.detach(), atol=2e-2)
+    assert back.li_grid == kw["li_grid"] and back.P.shape == (5, kw["li_grid"] ** 2, 128)
+
+
+def _taught_root(tmp_path, names, d=24):
+    import numpy as np
+    G = np.random.default_rng(1).normal(size=(5, d)).astype(np.float32)
+    G /= np.linalg.norm(G, axis=1, keepdims=True)
+    (tmp_path / "i1").mkdir()
+    np.savez(tmp_path / "i1" / "taught.npz", names=np.array(names), matrix=G)
+    return G
+
+
+def test_siglip_text_mapped_into_another_runs_glyph_space_round_trips(monkeypatch, tmp_path):
+    names = _tiny_siglip(monkeypatch)
+    G = _taught_root(tmp_path, names)
+    sc = tr.GlyphScorer(_gly_args(glyph_from="taught"), names, "cpu", root=tmp_path)
+    W = sc.extra["proj"].weight.detach()                  # (24, 16): keeps dot products
+    assert torch.allclose(W.T @ W, torch.eye(16), atol=1e-4)
+    assert torch.allclose(sc.G, torch.tensor(G))
+    s = sc(["call mom", "buy milk"], [0, 2])
+    s.sum().backward()
+    assert W.shape == sc.extra["proj"].weight.grad.shape
+    sc.save(tmp_path / "best")
+    back = tr.GlyphScorer(_gly_args(init=str(tmp_path / "best")), names, "cpu", train=False)
+    back.text.eval()
+    with torch.no_grad():
+        assert torch.allclose(back(["call mom", "buy milk"], [0, 2]), s.detach(), atol=1e-4)
+
+
+def test_first_stage_head_starts_at_the_linear_fit_and_round_trips(tmp_path):
+    import numpy as np
+    names = [f"i{j}" for j in range(5)]
+    _taught_root(tmp_path, names)
+    X = np.random.default_rng(2).normal(size=(5, 6)).astype(np.float32)
+    (tmp_path / "F1-x").mkdir()
+    np.savez(tmp_path / "F1-x" / "icon_matrix.npz", names=np.array(names[::-1]), matrix=X[::-1])
+    kw = dict(model="F1-x", text_tower="first", scale0=2.0, models=str(tmp_path))
+    sc = tr.GlyphScorer(_gly_args(glyph_from="taught", **kw), names, "cpu", root=tmp_path)
+    W, _ = tr.fit_map(X, sc.G.numpy(), orthogonal=False)
+    q = np.random.default_rng(3).normal(size=(2, 6)).astype(np.float32)
+    sc.set_vectors(["a", "b"], q)
+    sc.text.eval()
+    want = torch.nn.functional.normalize(torch.tensor(q @ W), dim=-1)
+    with torch.no_grad():
+        assert torch.allclose(sc.encode_text(["b", "a"], False), want[[1, 0]], atol=1e-5)
+        torch.nn.init.normal_(sc.text.mlp[3].weight, std=0.1)
+        s = sc(["a", "b"], [1, 4])
+        sc.save(tmp_path / "best")
+        back = tr.GlyphScorer(_gly_args(init=str(tmp_path / "best"), models=str(tmp_path)), names, "cpu", train=False)
+        back.set_vectors(["a", "b"], q)
+        back.text.eval()
+        assert back.tower == "first" and torch.allclose(back(["a", "b"], [1, 4]), s, atol=1e-5)
+
+
+def test_text_sides_without_a_glyph_space_or_with_patches_are_refused():
+    for kw in (dict(text_tower="e5"), dict(glyph_from="x", li=True), dict(glyph_from="x", vision_layers=4)):
+        with pytest.raises(SystemExit):
+            tr.GlyphScorer(_gly_args(**kw), [], "cpu")

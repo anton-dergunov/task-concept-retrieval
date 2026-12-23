@@ -15,6 +15,7 @@ Models (--model):
   RR@<x>, SET@<x>, PW@<x>   a trained run, imported to .cache/models/<RR-x> by f1_data.py import
   RR0@mini, RR0@bge, RR0@qwen   the untrained base models (zero-shot)
   GLY@<x>, GLY0@sb, GLY0@so  session I: SigLIP 2 text vs the glyph image, trained / zero-shot
+                            (session L: other text sides in the same glyph space, glyph patches)
   ID                        the first stage itself (a check: must equal its stored ranking)
 Candidates (--cands):
   first   the first stage's top 20 by max(title view, parent view), as silver's pfuse-max;
@@ -206,9 +207,15 @@ class Reranker:
         if i["kind"] == "glyph":       # SigLIP: the run's text tower and glyph vectors (no image tower)
             a = Namespace(model=i["base_model"], init=str(i["path"]) if i["path"] else None,
                           max_len=i.get("max_len") or 64, glyph_vectors=i.get("glyph_vectors", ""),
-                          vision_layers=0)
+                          vision_layers=0, models=str(MODELS_DIR))
             self.scorer = tr.GlyphScorer(a, self.names, device, train=False)
             self.scorer.text.eval()
+            if self.scorer.tower == "first":       # a head on the first stage's own query vectors
+                first = self.scorer.base_run.replace("F1-", "F1@", 1)
+                rows, z = load_first(first)
+                at = {str(t): j for j, t in enumerate(z["task_id"])}
+                by = {r["parent"] or r["title"]: at[r["task_id"]] for r in rows}
+                self.scorer.set_vectors(list(by), z["qp"][list(by.values())])
             self.torch = torch
             return
         if i["kind"] == "qwen":

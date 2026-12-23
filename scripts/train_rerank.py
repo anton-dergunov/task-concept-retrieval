@@ -21,6 +21,10 @@ A reranker reorders the first stage's top K icons for a task. Four kinds:
         tower the icon's glyph (precomputed vectors, or a trained tail of the tower), score =
         temperature × cosine. The only kind that sees the glyph, not the icon's description.
         A cross-encoder can also see it, as picture tokens (--glyph-tokens; PairScorer).
+        Session L: the text side may be a cheaper tower projected into another run's glyph
+        space (--text-tower, --glyph-from), distilled from that run's text tower over every
+        glyph (--kd-teacher), and the score may add late interaction: each task token against
+        its best glyph patch (--li).
 
 Training lists (one per training row; no new labels):
   - VLM rows: a row whose task has a VLM list (vlm.jsonl: the big model's top 20, every
@@ -107,6 +111,7 @@ _LARGE_FIRST = "F1-all-large-para-all3k-vkd2"
 _SMALL_FIRST = "F1-all-kd-final-vkd2"
 _GLY = {"kind": "glyph", "model": "google/siglip2-base-patch16-256", "lr": 2e-5, "epochs": 5,
         "lists": 32, "group": 0, "unknown": "soft", "bce_weight": 0.0, "max_len": 64}
+_TAUGHT, _KD_RUN = "gly-so-img", "GLY-so-img"      # its glyph vectors (i1/ in the data), its text tower
 _SET = {"kind": "set", "first": _LARGE_FIRST, "lr": 1e-3, "epochs": 30, "lists": 128,
         "judge_per_epoch": 0, "evals_per_epoch": 1, "patience": 5}
 PRESETS = {
@@ -172,6 +177,25 @@ PRESETS = {
     "GLY@so-b8": {**_GLY, "model": "google/siglip2-so400m-patch16-256", "lr": 1e-5, "epochs": 3, "lists": 8},
     "GLY@sb-b8": {**_GLY, "epochs": 2, "lists": 8},
     "GLY@sb-img8": {**_GLY, "vision_layers": 8, "epochs": 2, "lists": 8, "checkpointing": True},
+    # session L (reranker-plan.md §16), track 1: cheaper text sides taught to hit GLY@so-img's
+    # trained glyph vectors, which stay fixed. -tv: the vectors alone; -tkd: also distilled
+    # from so-img's text tower (KL over all glyphs, on the step's texts and unlabelled ones).
+    # e5s: the small model's encoder; head: a small head on the first stage's own query vector
+    "GLY@sb-tv": {**_GLY, "glyph_from": _TAUGHT},
+    "GLY@sb-tkd": {**_GLY, "glyph_from": _TAUGHT, "kd_teacher": _KD_RUN},
+    "GLY@e5s-tkd": {**_GLY, "model": _SMALL_FIRST, "text_tower": "e5", "lr": 5e-5, "scale0": 4.4,
+                    "glyph_from": _TAUGHT, "kd_teacher": _KD_RUN},
+    "GLY@head-tkd": {**_GLY, "model": _LARGE_FIRST, "text_tower": "first", "lr": 3e-4, "scale0": 4.4,
+                     "glyph_from": _TAUGHT, "kd_teacher": _KD_RUN},
+    # track 2: late interaction over the glyph's patches (MaxSim, as ColBERT / ColPali), added to
+    # the pooled cosine. li1 (the patches' mean) is the control: the same parameters, no spatial
+    # detail; li4 a 16-patch index; lo MaxSim alone; img-li trains the last 4 vision blocks too
+    "GLY@sb-li": {**_GLY, "li": True},
+    "GLY@sb-li1": {**_GLY, "li": True, "li_grid": 1},
+    "GLY@sb-li4": {**_GLY, "li": True, "li_grid": 4},
+    "GLY@sb-lo": {**_GLY, "li": True, "li_only": True},
+    "GLY@sb-img-li": {**_GLY, "li": True, "vision_layers": 4, "epochs": 2, "lists": 8},
+    "GLY@so-li": {**_GLY, "model": "google/siglip2-so400m-patch16-256", "lr": 1e-5, "li": True},
 }
 DEFAULTS = {"kind": "ce", "model": None, "first": _LARGE_FIRST, "lr": 3e-5, "epochs": 1, "lists": 4,
             "judge_per_epoch": 16000, "group": 8, "unknown": "mask", "soft_weight": 0.3, "soft_tau": 1.0,
@@ -183,7 +207,15 @@ DEFAULTS = {"kind": "ce", "model": None, "first": _LARGE_FIRST, "lr": 3e-5, "epo
             # glyph_vectors: an npz of glyph vectors to use instead of encoding the PNGs
             "glyph_tokens": 0, "glyph_shuffle": False, "glyph_lr": 1e-3,
             "glyph_model": "google/siglip2-base-patch16-256", "glyph_vectors": "",
-            "vision_layers": 0, "vision_lr": 1e-5, "scale_lr": 1e-3}
+            "vision_layers": 0, "vision_lr": 1e-5, "scale_lr": 1e-3,
+            # session L. text_tower: siglip (--model), e5 (an F1 run in --models, mean-pooled) or
+            # first (that run's frozen query vector + a head); glyph_from: fixed glyph vectors
+            # from the data's i1/<name>.npz, with a projection into their space (proj_lr);
+            # scale0: the log temperature to start at (0 = SigLIP's own)
+            "text_tower": "siglip", "glyph_from": "", "proj_lr": 1e-4, "scale0": 0.0,
+            "kd_teacher": "", "kd_weight": 1.0, "kd_tau": 0.25, "kd_extra": 40000,
+            # late interaction: patches pooled to li_grid x li_grid, li_dim-d token vectors
+            "li": False, "li_only": False, "li_grid": 16, "li_dim": 128, "li_lr": 3e-4}
 
 
 def log(msg: str) -> None:
@@ -290,6 +322,7 @@ class Lists:
         # queries.jsonl streamed: only the rows a list uses, only the fields it reads (the whole
         # file as dicts takes GBs)
         self.vlm_rows, self.judge_rows, val = [], [], []
+        want_extra, extra, extra_en = bool(getattr(a, "kd_teacher", "")), [], []
         keep = ("task_id", "orig_task_id", "source", "split", "lang", "text", "text_parent", "hard_negs", "sel")
         with open(root / "queries.jsonl", encoding="utf-8") as f:
             for i, line in enumerate(f):
@@ -302,6 +335,9 @@ class Lists:
                 elif q["split"] == "val" and not q.get("sel") and q["lang"] in BASE_LANGS and q["grades"]:
                     dst = val
                 else:
+                    if want_extra and q["split"] == "train" and q["source"].startswith(("distill", "free")):
+                        few = q["source"].startswith("free") and q["lang"] == "en"   # 58k of them: a sample
+                        (extra_en if few else extra).append(self.text(q))
                     continue
                 r = {k: q.get(k) for k in keep}
                 r["_i"] = i
@@ -309,11 +345,18 @@ class Lists:
                 dst.append(r)
         val.sort(key=lambda q: _h(f"rr-val:{q['task_id']}:{q['lang']}"))
         self.val_rows = val[:a.val_n] if a.val_n else val
+        self.extra = []                 # unlabelled texts for the distillation, none of them a val text
+        if want_extra:
+            seen = {self.text(q) for q in val} | {q["text"] for q in val}
+            extra = sorted(set(extra) - seen, key=lambda t: _h(f"kd:{t}"))
+            extra_en = sorted(set(extra_en) - seen - set(extra), key=lambda t: _h(f"kd:{t}"))
+            self.extra = (extra + extra_en[:max(0, a.kd_extra - len(extra))])[:a.kd_extra]
         if a.smoke:
             rng = random.Random(0)
             self.vlm_rows = rng.sample(self.vlm_rows, min(60, len(self.vlm_rows)))
             self.judge_rows = rng.sample(self.judge_rows, min(60, len(self.judge_rows)))
             self.val_rows = self.val_rows[:30]
+            self.extra = rng.sample(self.extra, min(60, len(self.extra)))
 
     @staticmethod
     def text(q: dict) -> str:
@@ -534,7 +577,8 @@ class GlyphTail(nn.Module):
         o = layer(h, None)
         return o[0] if isinstance(o, tuple) else o       # a tuple in transformers 4, a tensor in 5
 
-    def forward(self, h: torch.Tensor) -> torch.Tensor:
+    def states(self, h: torch.Tensor) -> torch.Tensor:
+        """The patch states after the final norm (what late interaction reads)."""
         ckpt = self.ckpt and self.training and torch.is_grad_enabled()
         for layer in self.layers:
             if ckpt:
@@ -542,7 +586,109 @@ class GlyphTail(nn.Module):
                 h = checkpoint(self._block, layer, h, use_reentrant=False)
             else:
                 h = self._block(layer, h)
-        return self.head(self.post(h))
+        return self.post(h)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return self.head(self.states(h))
+
+
+def fit_map(X: np.ndarray, Y: np.ndarray, orthogonal: bool, ridge: float = 1e-4) -> tuple:
+    """A linear map W (d_x, d_y) with X W ≈ Y over the icons both know (rows; a zero row is an
+    icon without a vector). orthogonal: the best map that keeps every dot product (Procrustes;
+    d_x <= d_y), for two image towers' vectors of the same glyphs. Otherwise ridge regression,
+    for icon text vectors against glyph vectors. Returns (W, mean cosine of the fit)."""
+    ok = (np.abs(X).sum(1) > 0) & (np.abs(Y).sum(1) > 0)
+    A, B = X[ok].astype(np.float64), Y[ok].astype(np.float64)
+    if orthogonal:
+        if A.shape[1] > B.shape[1]:
+            raise ValueError("an orthogonal map cannot keep dot products into fewer dimensions")
+        U, _, Vt = np.linalg.svd(A.T @ B, full_matrices=False)
+        W = U @ Vt
+    else:
+        lam = ridge * np.trace(A.T @ A)
+        W = np.linalg.solve(A.T @ A + lam * np.eye(A.shape[1]), A.T @ B)
+    P = A @ W
+    cos = (P * B).sum(1) / np.maximum(np.linalg.norm(P, axis=1) * np.linalg.norm(B, axis=1), 1e-9)
+    return W.astype(np.float32), float(cos.mean())
+
+
+class VectorHead(nn.Module):
+    """text_tower first: a frozen first-stage query vector -> the glyph space. A linear map
+    (started at fit_map's ridge fit) plus an MLP whose last layer starts at zero."""
+
+    def __init__(self, d: int, out: int, hidden: int = 1024):
+        super().__init__()
+        self.lin = nn.Linear(d, out, bias=False)
+        self.mlp = nn.Sequential(nn.Linear(d, hidden), nn.GELU(), nn.Dropout(0.1), nn.Linear(hidden, out))
+        nn.init.zeros_(self.mlp[3].weight)
+        nn.init.zeros_(self.mlp[3].bias)
+
+    def forward(self, q: torch.Tensor) -> torch.Tensor:
+        return self.lin(q) + self.mlp(q)
+
+
+def maxsim(H: torch.Tensor, M: torch.Tensor, P: torch.Tensor) -> torch.Tensor:
+    """Late interaction, pair by pair: H (n, L, d) token vectors, M (n, L) real tokens, P (n, p,
+    d) patch vectors, all L2-normalized. Each token takes its best patch's cosine; the mean
+    over the real tokens."""
+    best = torch.bmm(H, P.transpose(1, 2)).max(2).values
+    m = M.to(best.dtype)
+    return (best * m).sum(1) / m.sum(1).clamp(min=1)
+
+
+def pool_patches(h: torch.Tensor, grid: int) -> torch.Tensor:
+    """(N, side², d) patch states -> (N, grid², d): averages over square blocks."""
+    side = int(round(h.shape[1] ** 0.5))
+    if side * side != h.shape[1] or side % grid:
+        raise ValueError(f"{h.shape[1]} patches do not pool to {grid} x {grid}")
+    if grid == side:
+        return h
+    b = side // grid
+    x = h.reshape(h.shape[0], grid, b, grid, b, h.shape[2])
+    return x.float().mean((2, 4)).to(h.dtype).reshape(h.shape[0], grid * grid, h.shape[2])
+
+
+def e5_text_vectors(src: Path, texts: list, device: str, prefix: str, max_len: int) -> np.ndarray:
+    """Query vectors of an e5 checkpoint (an F1 run), as tcr/finetune.py's matcher encodes them:
+    mean-pooled, L2-normalized (fp16 weights on a GPU)."""
+    from transformers import AutoModel, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(src)
+    model = AutoModel.from_pretrained(src).to(device).eval()
+    if device == "cuda":
+        model.half()
+    order, out = sorted(range(len(texts)), key=lambda i: len(texts[i])), []
+    with torch.inference_mode():
+        for s0 in range(0, len(texts), 256):
+            e = tok([prefix + texts[i] for i in order[s0:s0 + 256]], padding=True, truncation=True,
+                    max_length=max_len, return_tensors="pt").to(device)
+            h = model(**e).last_hidden_state.float()
+            m = e["attention_mask"].unsqueeze(-1).float()
+            out.append(F.normalize((h * m).sum(1) / m.sum(1).clamp(min=1e-9), dim=-1).cpu().numpy().astype(np.float16))
+    V = np.concatenate(out)
+    back = np.empty_like(V)
+    back[order] = V
+    return back
+
+
+def cached_vectors(a, name: str, texts: list, fn) -> np.ndarray:
+    """fn(texts) -> vectors, kept in <models>/_vectors/<name>-<hash of the texts>.npz (the VM's
+    scratch disk: the runs of one session share it, and it is not saved with them)."""
+    sha = hashlib.sha1("\n".join(texts).encode()).hexdigest()
+    path = Path(a.models) / "_vectors" / f"{name}-{sha[:12]}.npz"
+    if path.exists():
+        log(f"{name}: {len(texts)} text vectors from {path}")
+        return np.load(path)["V"]
+    t0 = time.time()
+    V = fn(texts)
+    log(f"{name}: {len(texts)} texts encoded in {time.time() - t0:.0f} s")
+    if a.smoke:
+        return V
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        np.savez(f, V=V)
+    tmp.rename(path)
+    return V
 
 
 class GlyphScorer:
@@ -551,7 +697,17 @@ class GlyphScorer:
     vectors are fixed (vision_layers 0) or come from a trained tail of the vision tower. The
     temperature t starts at SigLIP's own and is learnt. Same interface as PairScorer, so
     train_pairs and the fp16 fallback serve both. A text is encoded once however many of its
-    pairs are scored. Text as SigLIP was trained: padded to 64 tokens, no attention mask."""
+    pairs are scored. Text as SigLIP was trained: padded to 64 tokens, no attention mask.
+
+    Session L adds, all off by default:
+      glyph_from   the glyph vectors of another run, and a linear map from the text side into
+                   their space, started in closed form (fit_map) rather than at random
+      text_tower   e5 (an F1 run's encoder) or first (its frozen query vector + VectorHead)
+      li           + exp(t2) · MaxSim(task tokens, glyph patches) in a learnt li_dim-d space
+    A trained run keeps these settings in glyph.json; extra.pt holds the map and the token
+    projection, patches.npz the projected patches, so the Mac needs no image tower."""
+
+    KEEP = ("text_tower", "li", "li_only", "li_grid", "li_dim")
 
     def __init__(self, a, names: list, device: str, train: bool = True, root: Path = None, out=None):
         from transformers import AutoModel, AutoTokenizer
@@ -560,59 +716,155 @@ class GlyphScorer:
         self.amp_ctx = lambda: torch.autocast("cuda", dtype=torch.float16)
         self.retries, self.recent = 0, collections.deque(maxlen=200)
         self.max_len = a.max_len or 64
-        self.lower = getattr(a, "lower", True)
         run = Path(a.init) if a.init else None
+        saved = json.loads((run / "glyph.json").read_text()) if run else {}
+        opt = {k: getattr(a, k, DEFAULTS[k]) for k in self.KEEP}
+        if run:                                        # runs before session L saved none of these
+            opt = {k: saved.get(k, DEFAULTS[k]) for k in self.KEEP}
+        self.tower, self.li, self.li_only = opt["text_tower"], opt["li"], opt["li_only"]
+        self.li_grid, self.li_dim = opt["li_grid"], opt["li_dim"]
+        self.lower = getattr(a, "lower", self.tower == "siglip")
         shuffle = bool(getattr(a, "glyph_shuffle", False))
+        glyph_from = "" if run else getattr(a, "glyph_from", "")
+        tail_n = 0 if run else getattr(a, "vision_layers", 0)
         if shuffle and getattr(a, "vision_layers", 0):
             raise SystemExit("--glyph-shuffle is for fixed glyph vectors (vision_layers 0)")
+        if glyph_from and (tail_n or shuffle or self.li):
+            raise SystemExit("--glyph-from gives fixed pooled vectors: not with a vision tail, --glyph-shuffle or --li")
+        if self.li and self.tower != "siglip":
+            raise SystemExit("--li needs SigLIP's own text and image towers")
+        if self.tower != "siglip" and not run and not glyph_from:
+            raise SystemExit(f"--text-tower {self.tower} has no glyph space of its own: give --glyph-from")
+        self.tail, self.hcache, self.hpatch, self.P = None, None, None, None
+        self.last, self.teacher, self.vec, self.base_run = None, None, {}, saved.get("base_run", "")
+        self.extra = nn.ModuleDict()                   # the map into the glyph space, the li projections
         # a trained run's own tokenizer: the same tokens whatever transformers version reads it
-        self.tok = AutoTokenizer.from_pretrained(run if run and (run / "tokenizer_config.json").exists() else a.model)
-        self.tail, self.hcache = None, None
-        if train and not run:
+        self.tok = None
+        if self.tower == "siglip":
+            self.tok = AutoTokenizer.from_pretrained(run if run and (run / "tokenizer_config.json").exists() else a.model)
+        scale0 = getattr(a, "scale0", 0.0)
+        G = None
+        if self.tower != "siglip":
+            self.base_run = self.base_run or a.model
+            src = Path(a.models) / self.base_run
+            G = glyph_vectors(a.model, names, device, None, None,
+                              str(run / "glyph_vectors.npz" if run else root / "i1" / f"{glyph_from}.npz"))
+            im = np.load(src / "icon_matrix.npz")
+            X, _ = align_rows(im["names"], im["matrix"].astype(np.float32), names)
+            if self.tower == "e5":
+                self.tok = AutoTokenizer.from_pretrained(src)
+                self.text = AutoModel.from_pretrained(src)
+                self.extra["proj"] = nn.Linear(X.shape[1], G.shape[1], bias=False)
+                lin = self.extra["proj"]
+            else:
+                self.text = VectorHead(X.shape[1], G.shape[1])
+                lin = self.text.lin
+            if not run:
+                W, fit = fit_map(X, G, orthogonal=False)
+                lin.weight.data = torch.tensor(W.T).contiguous()
+                log(f"text side {self.tower} ({self.base_run}): {X.shape[1]}-d -> {G.shape[1]}-d, started at a "
+                    f"ridge fit from its icon vectors to {glyph_from} (mean cosine {fit:.3f})")
+        elif train and not run:
             full = AutoModel.from_pretrained(a.model)
-            scale0 = float(full.logit_scale.detach())
+            scale0 = scale0 or float(full.logit_scale.detach())
             self.text = full.text_model
-            if a.vision_layers:
-                self._build_tail(full.vision_model, a.vision_layers, root)
+            if tail_n:
+                self._build_tail(full.vision_model, tail_n, root)
+            elif self.li:
+                self._build_patches(full.vision_model, root)
             del full                                   # the rest of the vision tower is not needed
         else:
             self.text = siglip_text(a.model)
-            scale0 = 0.0
         if run:                                        # a trained run: the text delta, its glyph vectors
             delta = torch.load(run / "text_delta.pt", map_location="cpu")
             bad = self.text.load_state_dict(delta, strict=False).unexpected_keys
             if bad:
                 raise SystemExit(f"{run}: text_delta.pt has keys the text tower lacks: {bad[:3]}")
-            scale0 = json.loads((run / "glyph.json").read_text())["logit_scale"]
+            scale0 = saved["logit_scale"]
         self.text.to(device)
-        emb = self.text.embeddings.token_embedding.weight
-        emb.requires_grad_(False)
-        self.logit_scale = nn.Parameter(torch.tensor(scale0, device=device))
+        emb = getattr(self.text, "embeddings", None)
+        for n in ("token_embedding", "word_embeddings"):
+            if hasattr(emb, n):
+                getattr(emb, n).weight.requires_grad_(False)
+        self.logit_scale = nn.Parameter(torch.tensor(float(scale0), device=device))
+        self.li_scale = nn.Parameter(torch.tensor(math.log(20.0 if self.li_only else 10.0), device=device))
         if self.tail is None:
-            G = glyph_vectors(a.model, names, device, root, out, str(run / "glyph_vectors.npz") if run else a.glyph_vectors)
+            if G is None:
+                given = str(run / "glyph_vectors.npz") if run else (
+                    str(root / "i1" / f"{glyph_from}.npz") if glyph_from else a.glyph_vectors)
+                G = glyph_vectors(a.model, names, device, root, out, given)
             if shuffle and not run:                    # the control (a trained run saved its vectors shuffled)
                 G = G[derangement(len(G), a.seed)]
                 log("glyph vectors shuffled: every icon has another icon's glyph (the control)")
             self.G = torch.tensor(G, device=device)
+        if self.tower == "siglip" and glyph_from:      # SigLIP's own glyph vectors -> the other run's
+            own = glyph_vectors(a.model, names, device, root, out)
+            W, fit = fit_map(own, G, orthogonal=True)
+            self.extra["proj"] = nn.Linear(W.shape[0], W.shape[1], bias=False)
+            self.extra["proj"].weight.data = torch.tensor(W.T).contiguous()
+            log(f"text side {W.shape[0]}-d -> {W.shape[1]}-d, started at the orthogonal map from its own glyph "
+                f"vectors to {glyph_from} (mean cosine {fit:.3f})")
+        if self.li:
+            d = self.text.config.hidden_size
+            self.extra["li_t"] = nn.Linear(d, self.li_dim, bias=False)
+            if run:
+                z = np.load(run / "patches.npz")
+                m, _ = align_rows(z["names"], z["matrix"].reshape(len(z["names"]), -1), names)
+                self.P = torch.tensor(m.reshape(len(names), -1, self.li_dim)).half().to(device)
+            else:
+                dv = (self.hpatch if self.hpatch is not None else self.hcache).shape[-1]
+                self.extra["li_v"] = nn.Linear(dv, self.li_dim, bias=False)
+        if run and (run / "extra.pt").exists():
+            x = torch.load(run / "extra.pt", map_location="cpu")
+            if "proj" in x and "proj" not in self.extra:
+                h, w = x["proj"]["weight"].shape
+                self.extra["proj"] = nn.Linear(w, h, bias=False)
+            for k in self.extra:
+                self.extra[k].load_state_dict(x[k])
+            self.li_scale.data.fill_(saved.get("li_scale", 0.0))
+        self.extra.to(device)
         self.model = self.text                         # what train/eval mode applies to
 
-    def _build_tail(self, vision, n: int, root: Path) -> None:
-        """The inputs to the last n blocks for every glyph, computed once (fp16, on the device)."""
+    def _encode_glyphs(self, vision, root: Path, keep, bs: int) -> tuple:
+        """The whole vision tower over every glyph; keep(output) is stored (fp16, on the device).
+        Returns (stored, the first batch's pooled vectors)."""
         from transformers import AutoProcessor
         proc = AutoProcessor.from_pretrained(self.a.model)
-        vision = vision.to(self.device).eval()
-        L = len(vision.encoder.layers)
-        hs, ref = [], []
-        t0 = time.time()
-        bs = 64 if self.device == "cuda" else 16       # every layer's states are kept: ~3 GB at 64 on CPU
+        hs, ref = [], None
         with torch.inference_mode():
             for s0 in range(0, len(self.names), bs):
                 x = proc(images=glyph_images(root, self.names[s0:s0 + bs]), return_tensors="pt").to(self.device)
-                o = vision(pixel_values=x["pixel_values"], output_hidden_states=True)
-                hs.append(o.hidden_states[L - n].half())
-                if s0 == 0:
-                    ref = F.normalize(o.pooler_output.float(), dim=-1)
-        self.hcache = torch.cat(hs)
+                kept, pooled = keep(vision, x["pixel_values"])
+                hs.append(kept.half())
+                if ref is None:
+                    ref = F.normalize(pooled.float(), dim=-1)
+        return torch.cat(hs), ref
+
+    def _build_patches(self, vision, root: Path) -> None:
+        """Every glyph's frozen patch states (after the tower's final norm), pooled to li_grid²."""
+        vision = vision.to(self.device).eval()
+        t0 = time.time()
+
+        def keep(v, px):
+            o = v(pixel_values=px)
+            return pool_patches(o.last_hidden_state, self.li_grid), o.pooler_output
+
+        self.hpatch, _ = self._encode_glyphs(vision, root, keep, 64 if self.device == "cuda" else 16)
+        log(f"glyph patches: {tuple(self.hpatch.shape)} cached ({self.hpatch.numel() * 2 / 2**30:.2f} GB) "
+            f"in {time.time() - t0:.0f} s")
+
+    def _build_tail(self, vision, n: int, root: Path) -> None:
+        """The inputs to the last n blocks for every glyph, computed once (fp16, on the device)."""
+        vision = vision.to(self.device).eval()
+        L = len(vision.encoder.layers)
+        t0 = time.time()
+
+        def keep(v, px):
+            o = v(pixel_values=px, output_hidden_states=True)
+            return o.hidden_states[L - n], o.pooler_output
+
+        # every layer's states are kept: ~3 GB at 64 on CPU
+        self.hcache, ref = self._encode_glyphs(vision, root, keep, 64 if self.device == "cuda" else 16)
         for p in vision.parameters():
             p.requires_grad_(False)
         self.tail = GlyphTail(vision, n, ckpt=bool(getattr(self.a, "checkpointing", False))).to(self.device)
@@ -625,26 +877,83 @@ class GlyphScorer:
             f"tail vs whole tower: max |Δcos| {float((v - ref).abs().max()):.4f}")
 
     def params(self) -> list:
-        ps = [p for p in self.text.parameters() if p.requires_grad] + [self.logit_scale]
-        return ps + (list(self.tail.parameters()) if self.tail is not None else [])
+        return [p for g in self.param_groups() for p in g["params"]]
 
     def param_groups(self) -> list:
+        scales = ([] if self.li_only else [self.logit_scale]) + ([self.li_scale] if self.li else [])
         g = [{"params": [p for p in self.text.parameters() if p.requires_grad]},
-             {"params": [self.logit_scale], "lr": self.a.scale_lr, "weight_decay": 0.0}]
-        if self.tail is not None:
-            g.append({"params": list(self.tail.parameters()), "lr": self.a.vision_lr})
+             {"params": scales, "lr": self.a.scale_lr, "weight_decay": 0.0}]
+        for k, lr in (("proj", "proj_lr"), ("li_t", "li_lr"), ("li_v", "li_lr")):
+            if k in self.extra:
+                g.append({"params": list(self.extra[k].parameters()), "lr": getattr(self.a, lr)})
+        if self.tail is not None:                      # MaxSim alone never reaches the pooling head
+            ps = [p for n, p in self.tail.named_parameters() if not (self.li_only and n.startswith("head."))]
+            g.append({"params": ps, "lr": self.a.vision_lr})
         return g
 
-    def encode_text(self, texts: list, amp: bool) -> torch.Tensor:
+    def set_vectors(self, texts: list, V: np.ndarray) -> None:
+        """text_tower first: the frozen first-stage vector of every text this scorer will see."""
+        self.vec = {t: i for i, t in enumerate(texts)}
+        self.V = torch.tensor(np.asarray(V, np.float32), device=self.device)
+
+    def encode_full(self, texts: list, amp: bool) -> tuple:
+        """(pooled task vectors in the glyph space; token vectors and real-token mask with li)."""
+        ctx = self.amp_ctx() if amp else contextlib.nullcontext()
+        if self.tower == "first":
+            q = self.V[torch.tensor([self.vec[t] for t in texts], device=self.device)]
+            with ctx:
+                v = self.text(q)
+            return F.normalize(v.float(), dim=-1), None, None
         if self.lower:                                 # SigLIP 2 was trained on lowercased text
             texts = [t.lower() for t in texts]
+        if self.tower == "e5":
+            enc = self.tok(["query: " + t for t in texts], padding=True, max_length=self.max_len,
+                           truncation=True, return_tensors="pt").to(self.device)
+            with ctx:
+                h = self.text(**enc).last_hidden_state.float()
+                m = enc["attention_mask"].unsqueeze(-1).float()
+                v = self.extra["proj"](F.normalize((h * m).sum(1) / m.sum(1).clamp(min=1e-9), dim=-1))
+            return F.normalize(v.float(), dim=-1), None, None
         enc = self.tok(texts, padding="max_length", max_length=self.max_len, truncation=True,
                        return_tensors="pt").to(self.device)
         enc.pop("attention_mask", None)
-        ctx = self.amp_ctx() if amp else contextlib.nullcontext()
+        H = M = None
         with ctx:
-            v = _out(self.text(**enc))
-        return F.normalize(v.float(), dim=-1)
+            o = self.text(**enc)
+            v = _out(o)
+            if "proj" in self.extra:
+                v = self.extra["proj"](v)
+            if self.li:
+                # the tokenizer's pad id: SigLIP 2's config names another one
+                M = enc["input_ids"] != self.tok.pad_token_id
+                L = max(1, int(M.sum(1).max()))        # right-padded: the rest is padding everywhere
+                M, H = M[:, :L], self.extra["li_t"](o.last_hidden_state[:, :L])
+        if H is not None:
+            H = F.normalize(H.float(), dim=-1)
+        return F.normalize(v.float(), dim=-1), H, M
+
+    def encode_text(self, texts: list, amp: bool) -> torch.Tensor:
+        return self.encode_full(texts, amp)[0]
+
+    def glyph_feats(self, u: torch.Tensor, amp: bool) -> tuple:
+        """Pooled vectors and (with li) patch vectors of these icon indices, with gradient
+        through whatever trains."""
+        ctx = self.amp_ctx() if amp else contextlib.nullcontext()
+        G = P = None
+        with ctx:
+            if self.tail is not None:
+                h = self.tail.states(self.hcache[u] if amp else self.hcache[u].float())
+                G = self.tail.head(h)
+                if self.li:
+                    P = self.extra["li_v"](pool_patches(h, self.li_grid))
+            else:
+                G = self.G[u]
+                if self.P is not None:
+                    P = self.P[u]
+                elif self.li:
+                    P = self.extra["li_v"](self.hpatch[u] if amp else self.hpatch[u].float())
+        G = F.normalize(G.float(), dim=-1) if self.tail is not None else G
+        return G, (F.normalize(P.float(), dim=-1) if P is not None else None)
 
     def glyphs(self, icons, amp: bool) -> torch.Tensor:
         """Glyph vectors for these icon indices (with gradient through a trained tail)."""
@@ -652,10 +961,7 @@ class GlyphScorer:
         if self.tail is None:
             return self.G[ix]
         u, inv = torch.unique(ix, return_inverse=True)
-        ctx = self.amp_ctx() if amp else contextlib.nullcontext()
-        with ctx:
-            v = self.tail(self.hcache[u] if amp else self.hcache[u].float())
-        return F.normalize(v.float(), dim=-1)[inv]
+        return self.glyph_feats(u, amp)[0][inv]
 
     def __call__(self, texts: list, icons: list) -> torch.Tensor:
         s = self._score(texts, icons, self.amp)
@@ -671,32 +977,83 @@ class GlyphScorer:
     def _score(self, texts: list, icons: list, amp: bool) -> torch.Tensor:
         uniq = list(dict.fromkeys(texts))
         at = {t: i for i, t in enumerate(uniq)}
-        T = self.encode_text(uniq, amp)
         ti = torch.tensor([at[t] for t in texts], device=self.device)
-        return self.logit_scale.exp() * (T[ti] * self.glyphs(icons, amp)).sum(-1)
+        if not getattr(self, "li", False):
+            T = self.encode_text(uniq, amp)
+            self.last = (uniq, T)                      # the distillation reads the step's vectors
+            return self.logit_scale.exp() * (T[ti] * self.glyphs(icons, amp)).sum(-1)
+        T, H, M = self.encode_full(uniq, amp)
+        self.last = (uniq, T)
+        u, inv = torch.unique(torch.as_tensor(icons, device=self.device), return_inverse=True)
+        G, P = self.glyph_feats(u, amp)
+        s = self.li_scale.exp() * maxsim(H[ti], M[ti], P[inv])
+        return s if self.li_only else s + self.logit_scale.exp() * (T[ti] * G[inv]).sum(-1)
+
+    # --- distillation (kd_teacher): the teacher's text vectors live in the same glyph space ---
+
+    def set_teacher(self, texts: list, V: np.ndarray, log_scale: float, G: np.ndarray) -> None:
+        """The teacher's vector of every text a step can see. Its glyph vectors must be ours."""
+        gap = float(np.abs(np.asarray(G, np.float32) - self.G.cpu().numpy()).max())
+        if gap > 1e-3:
+            raise SystemExit(f"the teacher's glyph vectors are not this run's (max |Δ| {gap:.4f})")
+        self.teacher = {"at": {t: i for i, t in enumerate(texts)},
+                        "V": torch.tensor(np.asarray(V), device=self.device), "scale": math.exp(log_scale)}
+
+    def kd_loss(self, extra: list) -> torch.Tensor:
+        """KL(teacher ‖ student) between their softmaxes over every glyph at temperature kd_tau,
+        averaged over the texts just scored and `extra` unlabelled ones. The teacher learnt its
+        scale on lists of 20, so over 2,862 glyphs it is nearly flat (GLY@so-img: 5% of the mass
+        on its top 20 at temperature 1, 80% at 0.25): without sharpening there is little to teach."""
+        uniq, T = self.last
+        if extra:
+            T, uniq = torch.cat([T, self.encode_text(extra, self.amp)]), uniq + extra
+        t = self.teacher
+        V = t["V"][torch.tensor([t["at"][x] for x in uniq], device=self.device)].float()
+        tau = self.a.kd_tau
+        p = torch.log_softmax(t["scale"] / tau * V @ self.G.T, 1)
+        q = torch.log_softmax(self.logit_scale.exp() / tau * T @ self.G.T, 1)
+        return (p.exp() * (p - q)).sum(1).mean()
 
     @torch.no_grad()
+    def all_feats(self) -> tuple:
+        """Every icon's pooled vector and (with li) its patch vectors in fp16, as inference uses them."""
+        if self.tail is None and (not self.li or self.P is not None):
+            return self.G, self.P
+        was = self.tail.training if self.tail is not None else None
+        if self.tail is not None:
+            self.tail.eval()
+        Gs, Ps = [], []
+        for s0 in range(0, len(self.names), 128):
+            G, P = self.glyph_feats(torch.arange(s0, min(s0 + 128, len(self.names)), device=self.device), False)
+            Gs.append(G)
+            if P is not None:
+                Ps.append(P.half())
+        if self.tail is not None:
+            self.tail.train(was)
+        return torch.cat(Gs), (torch.cat(Ps) if Ps else None)
+
     def all_glyphs(self) -> torch.Tensor:
-        if self.tail is None:
-            return self.G
-        was = self.tail.training
-        self.tail.eval()
-        out = torch.cat([F.normalize(self.tail(self.hcache[s0:s0 + 128].float()).float(), dim=-1)
-                         for s0 in range(0, len(self.names), 128)])
-        self.tail.train(was)
-        return out
+        return self.all_feats()[0]
 
     @torch.no_grad()
     def score_lists(self, lists: list, chunk: int = 128) -> list:
         was = self.text.training
         self.text.eval()
-        G = self.all_glyphs()
+        G, P = self.all_feats()
         uniq = list(dict.fromkeys(L["text"] for L in lists))
-        T = torch.cat([self.encode_text(uniq[s0:s0 + chunk], self.amp) for s0 in range(0, len(uniq), chunk)])
+        parts = [self.encode_full(uniq[s0:s0 + chunk], self.amp) for s0 in range(0, len(uniq), chunk)]
+        T = torch.cat([p[0] for p in parts])
+        toks = [(H[i], M[i]) for _, H, M in parts if H is not None for i in range(len(H))]
         at = {t: i for i, t in enumerate(uniq)}
-        scale = self.logit_scale.exp()
-        out = [(scale * (G[torch.as_tensor(L["cands"], device=self.device)] @ T[at[L["text"]]])).float().cpu().numpy()
-               for L in lists]
+        out = []
+        for L in lists:
+            c, j = torch.as_tensor(L["cands"], device=self.device), at[L["text"]]
+            s = 0.0 if self.li_only else self.logit_scale.exp() * (G[c] @ T[j])
+            if self.li:
+                H, M = toks[j]
+                n = len(c)
+                s = s + self.li_scale.exp() * maxsim(H.expand(n, *H.shape), M.expand(n, *M.shape), P[c].float())
+            out.append(s.float().cpu().numpy())
         self.text.train(was)
         return out
 
@@ -705,11 +1062,65 @@ class GlyphScorer:
         keep = {n for n, p in self.text.named_parameters() if p.requires_grad}
         torch.save({k: v.detach().cpu() for k, v in self.text.state_dict().items() if k in keep},
                    path / "text_delta.pt")
+        G, P = self.all_feats()
         np.savez(path / "glyph_vectors.npz", names=np.array(self.names),
-                 matrix=self.all_glyphs().cpu().numpy().astype(np.float32), model=self.a.model)
-        (path / "glyph.json").write_text(json.dumps({"logit_scale": float(self.logit_scale.detach()),
-                                                     "base_model": self.a.model}))
-        self.tok.save_pretrained(path)
+                 matrix=G.cpu().numpy().astype(np.float32), model=self.a.model)
+        if P is not None:                              # projected: 2,862 x li_grid² x li_dim in fp16
+            np.savez(path / "patches.npz", names=np.array(self.names), matrix=P.cpu().numpy())
+        if len(self.extra):
+            torch.save({k: {n: v.detach().cpu() for n, v in m.state_dict().items()}
+                        for k, m in self.extra.items() if k != "li_v"}, path / "extra.pt")
+        (path / "glyph.json").write_text(json.dumps({
+            "logit_scale": float(self.logit_scale.detach()), "base_model": self.a.model, "text_tower": self.tower,
+            "base_run": self.base_run, "li": self.li, "li_only": self.li_only, "li_grid": self.li_grid,
+            "li_dim": self.li_dim, "li_scale": float(self.li_scale.detach())}))
+        if self.tok is not None:
+            self.tok.save_pretrained(path)
+
+
+def distill_setup(name: str, a, lists: Lists, scorer: GlyphScorer, dev: str) -> list:
+    """What a session-L text side needs before the first step: the frozen first-stage vectors
+    (text_tower first) and the teacher's text vectors, for every text the run will see: its
+    epochs' lists, the validation rows, the unlabelled extras. Returns the extras."""
+    texts = {lists.text(q) for ep in range(a.epochs) for q in lists.epoch_lists(ep, a.seed, a.judge_per_epoch)}
+    texts = sorted(texts | set(lists.extra))
+    if a.text_tower == "first":
+        every = sorted(set(texts) | {lists.text(q) for q in lists.val_rows})
+        man = lists.manifest
+        scorer.set_vectors(every, cached_vectors(a, a.model, every, lambda ts: e5_text_vectors(
+            Path(a.models) / a.model, ts, dev, man["query_prefix"], man["max_query_len"])))
+    if not a.kd_teacher:
+        return []
+    src = Path(a.models) / a.kd_teacher
+    if not (src / "glyph.json").exists():
+        raise SystemExit(f"no teacher at {src} (ks.get_model('{a.kd_teacher}'))")
+    info = json.loads((src / "glyph.json").read_text())
+
+    def teach(ts: list) -> np.ndarray:
+        t = GlyphScorer(argparse.Namespace(model=info["base_model"], init=str(src), max_len=64, glyph_vectors="",
+                                           vision_layers=0, models=a.models), lists.names, dev, train=False)
+        t.text.eval()
+        order, vs = sorted(range(len(ts)), key=lambda i: len(ts[i])), []
+        with torch.inference_mode():
+            for s0 in range(0, len(ts), 128):
+                part = [ts[i] for i in order[s0:s0 + 128]]
+                v = t.encode_text(part, t.amp)
+                if not bool(torch.isfinite(v).all()):
+                    v = t.encode_text(part, False)
+                vs.append(v.cpu().numpy().astype(np.float16))
+        V = np.concatenate(vs)
+        back = np.empty_like(V)
+        back[order] = V
+        return back
+
+    V = cached_vectors(a, a.kd_teacher, texts, teach)
+    if dev == "cuda":
+        torch.cuda.empty_cache()
+    z = np.load(src / "glyph_vectors.npz")
+    scorer.set_teacher(texts, V, info["logit_scale"], align_rows(z["names"], z["matrix"].astype(np.float32), lists.names)[0])
+    log(f"{name}: distilled from {a.kd_teacher} over {len(scorer.G)} glyphs, weight {a.kd_weight}, temperature {a.kd_tau}; "
+        f"{len(texts)} texts, {len(lists.extra)} of them unlabelled")
+    return lists.extra
 
 
 # --- cross-encoder and decoder rerankers ---------------------------------------------------
@@ -1150,8 +1561,8 @@ def train(name: str, a, root: Path) -> None:
 def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, eval_fn, save_fn,
           params: list, opt, dev: str, scorer=None) -> None:
     """The shared loop: warmup + linear decay, AMP scaler, evaluations, best checkpoint,
-    patience, --max-minutes, done.json. step_fn returns (listnet, bce) or (listnet, bce,
-    scores); with scores, their size is logged. `scorer` (a PairScorer) is switched to fp32
+    patience, --max-minutes, done.json. step_fn returns (listnet, bce), (listnet, bce,
+    scores) or (listnet, bce, scores, distillation loss); with scores, their size is logged. `scorer` (a PairScorer) is switched to fp32
     when fp16 keeps failing. Raises Diverged after more than 50 non-finite losses among the
     last 200 steps."""
     total = a.max_steps or steps_per_epoch * a.epochs
@@ -1178,7 +1589,7 @@ def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, e
     st["history"].append({"step": 0, **base})
     t_start, stop = time.time(), False
     def fresh():
-        return {"listnet": 0.0, "bce": 0.0, "n": 0, "sabs": 0.0, "smax": 0.0, "ns": 0}
+        return {"listnet": 0.0, "bce": 0.0, "kd": 0.0, "n": 0, "sabs": 0.0, "smax": 0.0, "ns": 0}
     acc = fresh()
     t_log = time.time()
     while st["step"] < total and not stop:
@@ -1188,6 +1599,9 @@ def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, e
             ln, bce = res[0], res[1]
             # a zero weight must not let a non-finite BCE through (0 × nan = nan)
             loss = ln + a.bce_weight * bce if a.bce_weight else ln
+            kd = res[3] if len(res) > 3 else None
+            if kd is not None:
+                loss = loss + a.kd_weight * kd
             ok = bool(torch.isfinite(loss))
             recent_nan.append(0 if ok else 1)
             if scorer is not None:
@@ -1217,6 +1631,7 @@ def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, e
                     f"{len(scorer.recent)} steps, scaler scale {scale}); training in fp32 from now on")
             st["step"] += 1
             acc["listnet"] += ln.item(); acc["bce"] += bce.item(); acc["n"] += 1
+            acc["kd"] += kd.item() if kd is not None else 0.0
             if len(res) > 2 and res[2] is not None and res[2].numel():
                 s_abs = res[2].detach().float().abs()
                 acc["sabs"] += s_abs.mean().item(); acc["smax"] = max(acc["smax"], s_abs.max().item()); acc["ns"] += 1
@@ -1225,6 +1640,8 @@ def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, e
                 mem = round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev == "cuda" else None
                 diag = {"nan": st["nan"], "skipped": st["skipped"], "fp32_retries": st["retries"],
                         "scale": scale, "amp": scorer.amp if scorer is not None else None}
+                if kd is not None:
+                    diag["kd"] = round(acc["kd"] / acc["n"], 4)
                 if acc["ns"]:
                     diag.update(s_abs_mean=round(acc["sabs"] / acc["ns"], 3), s_abs_max=round(acc["smax"], 3))
                 write({"step": st["step"], "listnet": round(acc["listnet"] / acc["n"], 4),
@@ -1232,6 +1649,7 @@ def _loop(name: str, a, out: Path, n_rows: int, steps_per_epoch: int, step_fn, e
                        "sec_per_step": round(dt, 3), "max_mem_gb": mem, **diag})
                 if st["step"] % 100 == 0 or a.smoke:
                     sz = (f", |s| {diag['s_abs_mean']:.2f} max {diag['s_abs_max']:.1f}" if acc["ns"] else "")
+                    sz += f", kd {diag['kd']:.3f}" if "kd" in diag else ""
                     log(f"{name} step {st['step']}/{total} listnet {acc['listnet'] / acc['n']:.3f} "
                         f"bce {acc['bce'] / acc['n']:.3f}{sz}; nan {st['nan']}, skipped {st['skipped']}, "
                         f"fp32 {st['retries']}, scale {scale} ({dt:.2f} s/step, "
@@ -1285,7 +1703,8 @@ def meta(a, name: str, st: dict, m: dict) -> dict:
             "layers": a.layers, "k": K, "qwen_instruction": QWEN_INSTRUCTION if a.kind == "qwen" else None,
             "step": st["step"], "val": m, "residual": bool(a.residual),
             "glyph_tokens": a.glyph_tokens, "glyph_shuffle": bool(a.glyph_shuffle), "glyph_model": a.glyph_model,
-            "vision_layers": a.vision_layers}
+            "vision_layers": a.vision_layers, "text_tower": a.text_tower, "glyph_from": a.glyph_from,
+            "kd_teacher": a.kd_teacher, "li": bool(a.li), "li_only": bool(a.li_only), "li_grid": a.li_grid}
 
 
 def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
@@ -1313,6 +1732,9 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
     log(f"{name}: val lists from {a.first}'s top {K}: nDCG@5 {first['ndcg5']} in that order")
     rows0 = lists.epoch_lists(0, a.seed, a.judge_per_epoch)
     steps_per_epoch = max(1, len(rows0) // a.lists)
+    extras = distill_setup(name, a, lists, scorer, dev) if a.kind == "glyph" else []
+    if extras:
+        random.Random(a.seed).shuffle(extras)
     cache = {"epoch": -1, "rows": None}
 
     def step_fn(epoch, b):
@@ -1342,7 +1764,12 @@ def train_pairs(name: str, a, lists: Lists, out: Path, dev: str) -> None:
             valid[li, :n] = True
         if beta is not None:
             s = s + beta * zs
-        return (*list_loss(s, g, valid, soft, a), s_flat.detach())
+        losses = (*list_loss(s, g, valid, soft, a), s_flat.detach())
+        if a.kind == "glyph" and scorer.teacher is not None:   # as many unlabelled texts as lists
+            at = (epoch * steps_per_epoch + b) * a.lists
+            ex = list(dict.fromkeys(extras[(at + k) % len(extras)] for k in range(a.lists))) if extras else []
+            return (*losses, scorer.kd_loss(ex))
+        return losses
 
     def eval_fn():
         sc = scorer.score_lists(val_lists, chunk=a.eval_chunk)

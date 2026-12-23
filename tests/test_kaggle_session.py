@@ -243,3 +243,23 @@ def test_reranker_presets_go_to_train_rerank(ks):
     assert ks._script("--run F1@all-large") == ks.TRAIN
     with pytest.raises(AssertionError):
         ks._script("--run GLY@sb,F1@all")
+
+
+@pytest.mark.parametrize("files,ok", [(["config.json", "icon_matrix.npz"], True),
+                                      (["glyph.json", "text_delta.pt", "glyph_vectors.npz"], True),
+                                      (["glyph.json"], False)])
+def test_get_model_takes_f1_checkpoints_and_glyph_runs(ks, tmp_path, files, ok):
+    src = tmp_path / "src" / "X-run"
+    src.mkdir(parents=True)
+    for f in files:
+        (src / f).write_text("x")
+    tar = tmp_path / "x.tar.zst"
+    subprocess.run(f"tar -cf - -C '{src.parent}' X-run | zstd -q -o '{tar}'", shell=True, check=True)
+    ks.S["bucket"].store["f1/models/X-run.tar.zst"] = tar.read_bytes()
+    FakeBlob.download_to_filename = lambda self, p, timeout=None: Path(p).write_bytes(self.bucket.store[self.name])
+    if ok:
+        ks.get_model("X-run")
+        assert (ks.MODELS / "X-run" / files[0]).exists()
+    else:
+        with pytest.raises(AssertionError):
+            ks.get_model("X-run")

@@ -37,13 +37,17 @@ done
 for m in GLY@so-b8 GLY@sb-b8 GLY@sb-img8; do
   score "$m"
 done
+# session L: cheaper text sides in GLY@so-img's glyph space; late interaction over glyph patches
+for m in GLY@sb-tv GLY@sb-tkd GLY@e5s-tkd GLY@head-tkd GLY@sb-li GLY@sb-li1 GLY@sb-li4 GLY@sb-lo GLY@sb-img-li GLY@so-li; do
+  score "$m"
+done
 score RR@mini --cands vlm            # the VLM's own 20 icons: direct comparison
 for m in RR@mini SET@large; do score "$m" --subset 1000; done   # the slow models' tasks
 if [ "${1:-all}" != "cheap" ]; then
   # slow: a fixed 1,000-task subset (bge ~45 min, Qwen ~1.7 h on MPS); full dev only for a winner
   for m in RR@bge RR@bge-soft RR@qwen RR@qwen-soft; do score "$m" --subset 1000; done
   # deployment cost: CPU, 4 threads, a task's 20 pairs in one batch (once per model)
-  for m in SET@large RR@mini RR@bge RR@qwen GLY@sb GLY@so RR@mini-soft-gly; do
+  for m in SET@large RR@mini RR@bge RR@qwen GLY@sb GLY@so RR@mini-soft-gly GLY@sb-tkd GLY@e5s-tkd GLY@head-tkd GLY@sb-li; do
     if have "$m" && ! grep -qs "\"model\": \"$m\"" results/rerank/latency.jsonl; then run latency --model "$m" --n 10; fi
   done
 fi

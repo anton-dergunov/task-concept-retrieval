@@ -101,6 +101,9 @@ What each does:
   must have the local file's size and MD5) and tried 3 times. It never overwrites: a second
   save in the same tag is `f1_runs-<HHMMSS>.tar.zst`, and `f1_bucket.py fetch` takes all of
   them. It refuses only while queues still run (then `ks.stop()` or `ks.wrap_up()`).
+- `get_model(name)` pulls a finished checkpoint into `/tmp/ks/models/`: a first stage or an
+  encoder (F1 runs), or a glyph run as a distillation teacher (GLY runs). On the Mac,
+  `scripts/f1_bucket.py put-model <name>` puts it in the bucket first; it stays there 21 days.
 - `restore(run)` uses the copy in `/kaggle/working` when persistence kept it and its file
   sizes match the bucket's record, otherwise downloads the bucket's copy.
 - `wrap_up()` is the last cell: it stops the queues (SIGTERM to each queue's whole

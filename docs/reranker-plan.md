@@ -920,3 +920,153 @@ The yardstick is §14's seed gap, sb vs sb-s1: +0.003 [−0.001, +0.007] alone, 
 **Engineering.** The new presets need no new code; `GlyphTail` checkpoints any depth. A Mac
 smoke run of a vision tail now uses 2 lists per step: GLY@sb-img8's smoke at 8 lists (8 fp32
 blocks over up to ~160 glyphs a step) was paused by the memory watchdog (6 GB).
+
+### Results (run 2026-12-22, scored 2026-12-23)
+
+All three runs finished on Kaggle, none at its cap. Scored on full dev on the Mac
+(`rerank_round7_score.sh cheap`; `results/rerank/2026-12-23.md`); paired numbers from
+`silver_paired.py`.
+
+**Validation on Kaggle** (the same 1,000 pool val lists; the first stage has 0.633 there;
+earlier runs for reference):
+
+| arm | lists per step | trained vision blocks | best | at | train min | peak GB |
+|---|---:|---:|---:|---|---:|---:|
+| GLY@sb (I) | 32 | 0 | 0.599 | 4.75 of 5 epochs | 11 | 3.6 |
+| GLY@sb-b8 | 8 | 0 | 0.584 | 2 of 2 | 11 | 2.4 |
+| GLY@sb-img (I) | 8 | 4 of 12 | 0.614 | 2 of 2 | 83 | 9.9 |
+| GLY@sb-img8 | 8 | 8 of 12 | 0.611 | 2 of 2 | 193 | 6.0 (checkpointed) |
+| GLY@so (I) | 32 | 0 | 0.616 | 4.75 of 5 | 45 | 10.4 |
+| GLY@so-b8 | 8 | 0 | 0.625 | 2.25 of 3 (flat after) | 61 | 8.8 |
+| GLY@so-img (J) | 8 | 4 of 27 | **0.651** | 2.98 of 3 | 361 | 12.9 |
+
+**Silver dev, all 3,230 tasks** (gold + g1–g6; the first stage 0.661 / hit@1 0.782; mini-soft's
+two-way blend 0.678):
+
+| method | alone nDCG@5 | judged@1 | two-way `~bcv` | Δ vs first | three-way `~bcv3` (+ mini-soft) | Δ vs mini-soft's `~bcv` [95%] | hit@1 w / l |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GLY@sb-b8 | 0.607 | 0.934 | 0.681 | +0.021 | 0.688 | +0.010 [+0.007, +0.013] | 126 / 80 |
+| GLY@sb-img (I) | 0.628 | 0.949 | 0.685 | +0.024 | 0.691 | +0.012 [+0.009, +0.015] | 129 / 78 |
+| GLY@sb-img8 | 0.629 | 0.947 | 0.686 | +0.025 | 0.690 | +0.012 [+0.009, +0.015] | 143 / 84 |
+| GLY@so-b8 | 0.640 | 0.950 | 0.692 | +0.031 | 0.696 | +0.017 [+0.014, +0.021] | 159 / 81 |
+| **GLY@so-img** (J) | **0.664** | 0.965 | **0.697** | +0.036 | **0.700** | **+0.021 [+0.018, +0.025]** | 193 / 106 |
+
+Paired, per eval set:
+
+| A vs B | view | Δ nDCG@5 [95%] | Personal | Realistic | hit@1 A / B only |
+|---|---|---:|---:|---:|---:|
+| so-img vs so-b8 (**tail**) | alone | **+0.024 [+0.020, +0.029]** | +0.021 | +0.037 | 265 / 184 |
+| | `~bcv` | +0.005 [+0.002, +0.008] | +0.004 [−0.000, +0.009] | +0.009 [−0.001, +0.018] | 98 / 96 |
+| | `~bcv3` | **+0.004 [+0.001, +0.007]** | +0.001 [−0.003, +0.005] | +0.006 [−0.002, +0.014] | 99 / 90 |
+| so-b8 vs so (**batch**) | alone | +0.013 [+0.009, +0.017] | +0.013 | +0.008 [−0.006, +0.022] | 219 / 167 |
+| | `~bcv` | +0.002 [−0.001, +0.005] | −0.002 | +0.006 | 91 / 65 |
+| | `~bcv3` | +0.000 [−0.002, +0.003] | −0.002 | +0.004 | 64 / 45 |
+| sb-img vs sb-b8 (**tail**) | alone | **+0.021 [+0.016, +0.025]** | +0.020 | +0.030 | 264 / 192 |
+| | `~bcv` | +0.003 [+0.001, +0.006] | −0.002 | +0.003 | 106 / 95 |
+| | `~bcv3` | +0.003 [+0.000, +0.005] | +0.001 | −0.002 | 68 / 63 |
+| sb-b8 vs sb (**batch**) | alone | −0.001 [−0.005, +0.004] | +0.000 | −0.012 [−0.027, +0.003] | 216 / 206 |
+| | `~bcv3` | −0.001 [−0.004, +0.001] | +0.001 | +0.002 | 70 / 74 |
+| sb-img8 vs sb-img (**depth**) | alone | +0.001 [−0.003, +0.004] | +0.001 | −0.008 [−0.018, +0.003] | 166 / 175 |
+| | `~bcv3` | −0.000 [−0.002, +0.002] | −0.002 | −0.001 | 59 / 51 |
+
+### What it shows
+
+- **The tail is real, by the reading rule.** Trained vision blocks add +0.024 (so400m) and
+  +0.021 (base) alone, seven to eight times the seed gap. In the three-way blend so400m's
+  tail adds +0.004 with its interval above 0, which clears the +0.003 the rule asked for.
+- **Of so-img's +0.037 over GLY@so, about two thirds is the tail (+0.024) and one third the
+  batch (+0.013).** In the three-way blend all of it is the tail: the batch gives +0.000.
+- **§14's suspicion about base was wrong.** The steps explain none of it: sb-b8 lands on
+  GLY@sb (−0.001), and lower on val (0.584 vs 0.599, after 2 epochs against 5). sb-img's gain
+  over GLY@sb is the tail. The comparison at equal steps misled because sb-img saw each
+  list fewer times by then.
+- **Four blocks are enough on base.** Eight add nothing alone (+0.001) or blended (−0.000),
+  at 193 min against 83. So a deeper tail on so400m is not worth a session. Checkpointing
+  is: 8 checkpointed blocks peak at 6.0 GB, 4 plain ones at 9.9.
+- **What does not move: hit@1, and Personal.** In the blends the tail reorders below the top
+  (hit@1 99 / 90), and on Personal alone its `~bcv3` gain is +0.001 with 0 inside the interval.
+- **This recipe is close to saturated.** A probe with fixed weights (in-sample, first stage
+  0.5): so-img 0.698; so-img averaged with so-b8, 0.698; with sb-img, 0.697; three GLY towers
+  together, 0.698. sb-img averaged with sb-img8 gains +0.001. A perfect reorder of the same 20 icons
+  would score 0.917 / hit@1 0.988, so the candidates are not the limit. What the second stage
+  knows about a task and a glyph is.
+
+### Next
+
+Another run of the same kind will not close that gap. Two questions are worth a session, and
+session L (§16) asks both: whether the gain needs so400m's 2.4 GB text tower at all, and whether
+squeezing a glyph into one vector is what holds GLY back. The format-3 bundle waits for the
+first answer, since it decides which tower ships.
+
+## 16. Session L: a cheaper text tower, and glyph patches (prepared 2026-12-23)
+
+The author chose both directions of §15's "Next", with a blog post in mind. One GPU each.
+Cells: [kaggle-next-session.md](kaggle-next-session.md).
+
+### Track 1: does the gain need so400m's text tower?
+
+GLY@so-img costs 230 ms and 2.4 GB per task, nearly all of it the text tower. The picture side
+is a fixed matrix of 2,862 vectors. So these arms keep GLY@so-img's trained glyph vectors
+(1152-d, `i1/gly-so-img.npz` in the data) and train only a cheaper text side to reach them.
+
+| arm | text side | compared with |
+|---|---|---|
+| GLY@sb-tv | SigLIP 2 base + a linear map 768 → 1152; GLY@sb's schedule | GLY@sb: what better glyph vectors give the same tower |
+| GLY@sb-tkd | the same, distilled from so-img's text tower | sb-tv: distillation; so-img: what is still lost |
+| GLY@e5s-tkd | e5-small (the small model, F1@all-kd-final-vkd2; lr 5e-5) + a linear map 384 → 1152, distilled | sb-tkd: does SigLIP's own text pretraining matter? |
+| GLY@head-tkd | the big first stage's query vector, frozen, + a linear map and a 1-hidden-layer MLP (3.4M parameters), distilled | the first stage: glyph signal for almost no extra time or memory |
+
+- **The maps start in closed form.** SigLIP base: the orthogonal map (Procrustes) from its own
+  glyph vectors to so-img's, so it starts as the scorer it already was. The e5 sides: a ridge
+  fit from their icon vectors (text) to the glyph vectors. No task is used in either. The
+  ridge fit alone, untrained, reaches 0.453 nDCG@5 on the 1,000 val lists for e5-small, above
+  zero-shot SigLIP base (0.384). Its strength (1e-4) was picked on those val lists.
+- **Distillation.** KL between the teacher's and the student's softmax over all 2,862 glyphs,
+  weight 1, on the step's 32 texts plus 32 unlabelled ones (40,000 texts from the `distill-*`
+  and `free-*` rows, none of them a val text).
+- **It needs a temperature.** so-img learnt its scale on lists of 20, so over the whole
+  catalogue its softmax is nearly flat: at temperature 1 its top 20 hold 5% of the mass and
+  the loss starts at 0.2, with little to teach. At 0.25 they hold 80% (entropy 3.0 nats
+  against 7.7). `kd_tau` is 0.25.
+
+### Track 2: is one vector per glyph the bottleneck?
+
+GLY squeezes a glyph into one vector before it meets the task. Late interaction (ColBERT;
+ColPali does it with image patches) keeps them all: each task token takes the cosine of its
+best patch, and the score is the mean over the task's tokens, in a learnt 128-d space:
+
+score = e^t · cos(task, glyph) + e^t₂ · mean over tokens of max over patches cos(token, patch)
+
+| arm | patches | compared with |
+|---|---|---|
+| GLY@sb-li | all 16 × 16, frozen | GLY@sb |
+| GLY@sb-li1 | one, their mean | **the control**: the same parameters and token vectors, no spatial detail |
+| GLY@sb-li4 | 4 × 4, averaged | what a 16 times smaller index costs (12 MB against 187 MB in fp16) |
+| GLY@sb-lo | all, MaxSim alone (no pooled cosine) | sb-li |
+| GLY@sb-img-li | all, with the last 4 vision blocks trained; GLY@sb-img's schedule | GLY@sb-img: the real test, since frozen patches were never trained to match a text |
+| GLY@so-li | all, so400m, frozen | GLY@so |
+
+### The reading rules (fixed before the results)
+
+Paired, on silver dev; the yardstick is §14's seed gap (+0.003 alone, +0.000 in `~bcv3`).
+- **Patches matter** if sb-li beats sb-li1 *and* sb-img-li beats sb-img, alone, by more than
+  that gap with intervals above 0. For the agenda they must also add ≥ +0.003 in a blend. Only
+  then is so400m with trained patches (~6 h) worth a session. If sb-li1 gains as much as
+  sb-li over GLY@sb, the gain is the token vectors, not the patches.
+- **A cheap tower is enough** if its two-way blend is within 0.005 of GLY@so-img's 0.697. Then
+  it ships in the format-3 bundle instead of so-img.
+- **The free head** is worth shipping if its two-way blend adds ≥ +0.005 over the first stage.
+  A caveat: the first stage trained on these same rows, which sank the set models (§9). The
+  teacher's targets and the unlabelled texts may or may not get around that.
+
+### Engineering
+
+`GlyphScorer` takes other text sides (`text_tower` siglip / e5 / first), a map into another
+run's glyph space (`glyph_from`), a teacher (`kd_teacher`) and MaxSim (`li`). A run saves what
+the Mac needs: `glyph.json` (its settings), `extra.pt` (the map, the token projection) and
+`patches.npz` (projected patches), so no image tower runs there. Earlier runs load
+unchanged: GLY@sb and GLY@so-img reproduce their cached pair scores to 2e-5. Padding is masked by
+the tokenizer's pad id (0); SigLIP 2's config names another one (1, the end token). The
+teacher's text vectors are computed once per session and shared by the three distilled arms. On the Mac,
+a smoke run of GLY@sb-img-li needs `--checkpointing true --max-steps 3` and a process of its own:
+without checkpointing its training step passes 6 GB and the memory watchdog pauses it.
