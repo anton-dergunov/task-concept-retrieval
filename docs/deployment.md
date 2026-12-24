@@ -18,6 +18,9 @@ needs only `onnxruntime`, `tokenizers` and `numpy` to score with it.
 | `prior.npy` | the additive quality prior |
 | `bm25.npz` | B1 as a sparse vocab × icons matrix: Okapi's per-(term, icon) weight does not depend on the query, so a query's score is the sum of its tokens' rows |
 
+Formats 2 and 3 add the second stage's icon side: `docs.jsonl` (icon descriptions, format 2)
+or `glyph.npy` (glyph vectors, format 3).
+
 The M3 bundle is about 4 MB. The encoder is downloaded separately (235 MB). An F1 bundle
 (fine-tuned dual encoder, "F1 bundles" below) is dense-only: no `bm25.npz`, a zero prior.
 
@@ -82,12 +85,18 @@ load the tail grows (p95 348 ms), so the runner should keep 4 threads, or encode
 one at a time at low priority. The remaining ~100–300 ms could pay for a second stage,
 e.g. a small cross-encoder reranking the top-k (fine-tuning-plan.md "Two stages").
 
-### Built for the agenda (2026-12-19): format 2
+### In the agenda (2026-12-24): format 3
+
+**F1@all-large-para-all3k-vkd2 + GLY@sb-tkd**, bundle tag `F1GLY-39606110c3d1` (12.5 MB; the
+encoder 1.1 GB, unchanged; the glyph tower fp16 ONNX 567 MB), both pinned on Hugging Face. Silver dev: nDCG@5 0.694, hit@1
+0.829. What it does and the checks: "Format 3" below.
+
+### Before it (2026-12-19): format 2
 
 **F1@all-large-para-all3k-vkd2 + RR@mini-soft**, bundle tag `F1RR-d5c3a3b74ded` (8.5 MB; the
 encoder fp16 ONNX 1.1 GB, the cross-encoder fp16 ONNX 236 MB; "Format 2" below). It has been in
-the agenda's `icons/task-matcher/` since 2026-12-20, with its models pinned on Hugging Face. Its
-successor is chosen but not built ("Format 3" below). Silver dev (3,230 tasks, gold + g1–g6): nDCG@5 0.679, hit@1 0.812,
+the agenda's `icons/task-matcher/` from 2026-12-20 to 2026-12-24, with its models pinned on
+Hugging Face. Silver dev (3,230 tasks, gold + g1–g6): nDCG@5 0.679, hit@1 0.812,
 against 0.612 / 0.714 for the bundle it replaces. Checks on the Mac, under `nice` and load
 7–19:
 
@@ -231,50 +240,69 @@ throughout: constant folding stores the transposed Linear weights as fp32, the l
 them compute in fp32, and the file is 1.7 GB. onnxruntime's fp16 converter then makes every
 float tensor fp16, as it did for the fp32 trace (1.1 GB). Peak memory ~3.7 GB.
 
-## Format 3 (chosen 2026-12-23, not built): a glyph tower instead of the cross-encoder
+## Format 3: a glyph tower instead of the cross-encoder
 
-**First stage + GLY@sb-tkd over its top 20, two-way; RR@mini-soft is dropped.** Why:
-reranker-plan.md §16. On silver dev (held-out blend weights):
+```bash
+nice .venv/bin/python scripts/rerank_eval.py deploy --model GLY@sb-tkd      # w and the gate
+nice .venv/bin/python scripts/export_bundle.py --method F1 --run all-large-para-all3k-vkd2 \
+    --rerank GLY@sb-tkd --revision 28c9ba4e7260f87ca8e66af261f71b125e8ac9b9 \
+    --out .cache/bundles/F1GLY-sb-tkd
+nice .venv/bin/python scripts/export_bundle.py ... --check-only second      # then: --check-only bundle
+```
 
-| | nDCG@5 | hit@1 | second stage per task (PyTorch, CPU) |
-|---|---:|---:|---:|
-| format 2: + RR@mini-soft | 0.678 | 0.810 | 470 ms (1.4–2.5 s as ONNX) |
-| **format 3: + GLY@sb-tkd** | **0.694** | **0.829** | 39 ms, 1.1 GB |
-| + both | 0.697 | 0.833 | both |
-| + GLY@so-img | 0.697 | 0.829 | 230 ms, 2.4 GB |
-| + GLY@head-tkd (the fallback if memory decides) | 0.684 | 0.817 | 0.5 ms |
+**First stage + GLY@sb-tkd over its top 20, two-way; RR@mini-soft is dropped** (chosen
+2026-12-23, built 2026-12-24). Why: reranker-plan.md §16. On silver dev (held-out blend weights):
 
-What the second stage computes, from `.cache/models/GLY-sb-tkd` (`GlyphScorer` in
+| | nDCG@5 | hit@1 |
+|---|---:|---:|
+| format 2: + RR@mini-soft | 0.678 | 0.810 |
+| **format 3: + GLY@sb-tkd** | **0.694** | **0.829** |
+| + both | 0.697 | 0.833 |
+| + GLY@so-img | 0.697 | 0.829 |
+| + GLY@head-tkd | 0.684 | 0.817 |
+
+The first stage, the gate and the blend are format 2's. The second stage (`GlyphScorer` in
 `scripts/train_rerank.py` is the reference):
 
 1. **Text.** The parent view when the task has a parent, else the title, as for the
    cross-encoder, then **lowercased**. No "query: " prefix.
 2. **Tokens.** The run's own `tokenizer.json`, cut and padded to exactly 64 tokens with pad id 0.
    The model takes **no attention mask**. This is the opposite of the e5 encoder's rule, and a
-   runner that skips the padding will give wrong vectors without an error.
-3. **Text tower.** SigLIP 2 base's text model with `text_delta.pt` loaded over it, its pooled
-   output, then the 768 → 1152 map (`proj` in `extra.pt`), then L2-normalize. Export the tower
-   and the map as one ONNX graph. By parameter count (282M) it is ~0.56 GB in fp16, 0.39 GB of
-   that the 256k-token embedding table. Keeping only the tokens that the tasks' languages use
-   would shrink it, at a cost to the many-languages goal.
-4. **Glyphs.** `glyph_vectors.npz`, 2,862 × 1152, already normalized (6.6 MB in fp16), put in
-   `names.txt` order. No image tower ships.
-5. **Blend.** `w · z(text @ glyphs) + (1 − w) · z(first stage)` within the 20. The learnt scale
-   drops out of the z-score. `w` is 0.55 on all of dev (the held-out halves chose 0.60 and 0.55).
+   runner that skips the padding gives wrong vectors without an error.
+3. **Text tower.** SigLIP 2 base's text model and the 768 → 1152 map, one ONNX graph,
+   `input_ids` → `text_vector`. The runner normalizes it, as it does the e5 vector.
+4. **Glyphs.** `glyph.npy`, 2,862 × 1152, normalized, fp16, in `names.txt` order. No image tower
+   ships.
+5. **Blend.** `w · z(text @ glyphs) + (1 − w) · z(first stage)` within the 20, `w` = 0.55 (the best
+   on all of dev; the held-out halves chose 0.60 and 0.55).
 
-Still to do, in order:
+**Gate.** `first_z` again: AUC 0.748 against 0.698 for `blend_z`, and the lower log loss (0.401
+against 0.421). The threshold at P = 0.2 is 2.71, and every dev task shows an icon (precision
+82.9%). At 0.7 it would show 83.5% at 87.3%. The glyph tower has no counterpart of `ce_top`.
 
-- `rerank_eval.py deploy` accepts cross-encoders only: let it take a GLY run, refit `w` and the
-  gate (`first_z` was the best signal for format 2; `ce_top` needs a counterpart or goes).
-- `tcr/bundle.py` and `scripts/export_bundle.py`: the ONNX export, `BLEND_FORMAT` 3 and its
-  in-repo matcher. `docs.jsonl` is no longer needed.
-- agentic-org-planner's `scripts/org_task_icon_matcher.py`: a format-3 matcher beside
-  `BlendMatcher`. The manifest keeps `query.inputs`, so Emacs should need no change.
-- Checks, as for format 2: ONNX against PyTorch pair scores, the bundle against the stored
-  ranking, the runner against the in-repo matcher, silver unchanged at fp16, time and memory of
-  the runner for one task.
-- The author's Hugging Face upload, then a re-export with `--revision`. The new tag makes the agenda
-  match every task again.
+**Checks** (on the Mac, under `nice`; load 5–37):
+
+| check | result |
+|---|---|
+| ONNX tower (fp16) vs PyTorch, all 3,230 dev tasks × 20 | max \|Δ cos\| 0.0001; same blended top-1 99.75%; silver 0.6939 / 0.8285 against 0.6941 / 0.8291 |
+| bundle vs the stored `GLY@sb-tkd.v2+pfuse-max~bw0.55`, 300 dev tasks (fixed subset) | top-1 99.7% (1 differs); silver 0.678 / 0.820 against 0.678 / 0.823 |
+| the runner (Homebrew python3, onnxruntime 1.27) vs the in-repo matcher (1.30), 200 Realistic tasks | 200 / 200 identical |
+| the runner, one task (load + both models) | 4.5–5.2 s, max RSS 2.4 GB, peak footprint 3.6 GB (format 2: 5.8 s, 2.5 GB, 4.8 GB) |
+| the runner, 200 tasks in one process | 0.4–0.6 s per task, max RSS 2.9 GB, peak footprint 3.7 GB (format 2: 2.1 s, 3.5 GB, 5.2 GB) |
+
+The first two ran on the first export, before the lookup fix below. That fix leaves the tower's
+output bit-identical (20 random inputs); the runner's rows were measured after it.
+
+**Two things kept memory down.** The first build peaked at 6.3 GB, over the 6 GB at which the Mac's
+watchdog pauses a job:
+- **The token lookup.** SigLIP reshapes `input_ids` before the lookup, and onnxruntime runs an fp16
+  CPU node in fp32 when its input comes from another node. So it cast the whole 256,000-token
+  table on every call: 2.5 GB, and 130 ms instead of 84. The export makes the lookup read the graph's
+  input directly (`_lookup_from_input` in `tcr/bundle.py`). The output is bit-identical.
+- **One model at a time.** The runner scores the first stage for every task, frees that encoder, and
+  only then loads the tower.
+
+Trimming the tower's vocabulary (0.39 GB of the 0.57) is left for later, since it costs languages.
 
 ## Publishing the encoder (Hugging Face)
 
@@ -310,6 +338,20 @@ python3 -c "from huggingface_hub import HfApi; a = HfApi(); \
    'AntonDergunov/task-icon-reranker-mminilm')]"
 nice .venv/bin/python scripts/export_bundle.py --method F1 --run all-large-para-all3k-vkd2 \
     --rerank RR@mini-soft --revision <encoder sha> --rerank-revision <reranker sha> \
+    --out ../../products/agentic-org-planner/icons/task-matcher
+```
+
+The format-3 bundle (2026-12-24) keeps the encoder repo and its revision, and adds one repo for
+the glyph tower, with the bundle inside:
+
+```bash
+hf repos create AntonDergunov/task-icon-glyph-text-siglip2-base --public
+hf upload AntonDergunov/task-icon-glyph-text-siglip2-base .cache/onnx/GLY-sb-tkd . \
+    --commit-message "GLY@sb-tkd glyph text tower (fp16 ONNX) and format-3 bundle"
+python3 -c "from huggingface_hub import HfApi; \
+  print(HfApi().model_info('AntonDergunov/task-icon-glyph-text-siglip2-base').sha)"
+nice .venv/bin/python scripts/export_bundle.py --method F1 --run all-large-para-all3k-vkd2 \
+    --rerank GLY@sb-tkd --revision 28c9ba4e7260f87ca8e66af261f71b125e8ac9b9 --rerank-revision <sha> \
     --out ../../products/agentic-org-planner/icons/task-matcher
 ```
 

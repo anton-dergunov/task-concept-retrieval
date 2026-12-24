@@ -1240,7 +1240,7 @@ towers saw. `data/icons/` draws them up to three patches lower.
 ### Next
 
 1. **The format-3 bundle: first stage + GLY@sb-tkd, two-way, without mini-soft** (chosen
-   2026-12-23; the spec is in [deployment.md](deployment.md) "Format 3"). Against what the agenda
+   2026-12-23, built and checked 2026-12-24: [deployment.md](deployment.md) "Format 3"). Against what the agenda
    runs it is +0.015 nDCG@5, hit@1 0.829 against 0.810, and it replaces the cross-encoder's
    470 ms (1.4–2.5 s in the bundle) with 39 ms. Keeping mini-soft as well would add +0.003 for all
    of that time and memory. The free head is the fallback if memory decides.

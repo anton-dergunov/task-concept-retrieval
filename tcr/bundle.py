@@ -563,6 +563,21 @@ def export_ce_onnx(model_path: Path, out_dir: Path, precision: str = "fp16", hf_
     }
 
 
+def _lookup_from_input(path: Path) -> None:
+    """Make the token lookup of the graph in PATH read `input_ids` itself, not SigLIP's
+    reshaped copy of it (the same ids: the input is already [batch, length]). onnxruntime
+    runs an fp16 node on the CPU in fp32 when its input comes from another node: the lookup
+    then cast the whole 256,000-token table to fp32 on every call (2.5 GB and ~3x the time)."""
+    import onnx
+    model = onnx.load(str(path))
+    table = max(model.graph.initializer, key=lambda t: len(t.raw_data)).name
+    lookups = [n for n in model.graph.node if table in n.input]
+    if [n.op_type for n in lookups] != ["Gather"]:
+        raise ValueError(f"{path}: expected one Gather on the token table {table}")
+    lookups[0].input[1] = "input_ids"
+    onnx.save(model, str(path))
+
+
 def export_glyph_onnx(tower, model_path: Path, out_dir: Path, precision: str = "fp16", hf_repo: str = "",
                       revision: str = "main") -> dict:
     """Export the text side of glyph run MODEL_PATH (a GLY@ run with SigLIP's text tower) as
@@ -585,6 +600,7 @@ def export_glyph_onnx(tower, model_path: Path, out_dir: Path, precision: str = "
                               input_names=["input_ids"], output_names=["text_vector"],
                               dynamic_axes={"input_ids": {0: "batch"}, "text_vector": {0: "batch"}},
                               opset_version=17, dynamo=False)
+        _lookup_from_input(fp32)
     _onnx_at_precision(build, out_dir, target, precision)
     tok = json.loads((model_path / "tokenizer.json").read_text(encoding="utf-8"))
     pad = next(t["id"] for t in tok["added_tokens"] if t["content"] == "<pad>")
