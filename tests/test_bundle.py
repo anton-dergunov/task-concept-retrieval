@@ -212,7 +212,7 @@ def test_blend_bundle_round_trip(tmp_path):
     assert m["query"]["inputs"] == ["title", "parents"]          # what the agenda sends
     ce = _CE([0.0, 0.0, 3.0])
     enc = _TextEncoder()
-    got = bundle.BlendBundleMatcher(tmp_path, encoder=enc, cross_encoder=ce).decide_task(
+    got = bundle.BlendBundleMatcher(tmp_path, encoder=enc, second=ce).decide_task(
         {"title": "Save money", "parents": ["Shop"]})
     # the same arithmetic as rerank_eval.py's blend over the first stage's top 3
     f = np.maximum(np.eye(3, 4) @ enc.encode(["Save money"])[0], np.eye(3, 4) @ enc.encode(["Shop: Save money"])[0])
@@ -225,7 +225,7 @@ def test_blend_bundle_round_trip(tmp_path):
 def test_blend_first_z_gate_skips_the_cross_encoder(tmp_path):
     bundle.export_blend(tmp_path, NAMES, np.eye(3, 4), DOCS, SPEC, RR_SPEC, _fit(threshold=99.0))
     ce = _CE([0.0, 0.0, 0.0])
-    got = bundle.BlendBundleMatcher(tmp_path, encoder=_TextEncoder(), cross_encoder=ce).decide_task(
+    got = bundle.BlendBundleMatcher(tmp_path, encoder=_TextEncoder(), second=ce).decide_task(
         {"title": "Book the dentist"})
     assert got["icon"] is None and ce.calls == []
 
@@ -239,3 +239,92 @@ def test_blend_tag_covers_weight_and_threshold_not_urls(tmp_path):
     assert tag(_fit(weight=0.3)) != t1
     assert tag(_fit(threshold=1.5)) != t1
 
+
+# --- format 3: the same first stage and blend, a glyph tower as the second stage --------
+
+GLY_SPEC = {"name": "stub-glyph", "lowercase": True, "max_length": 64, "pad_to": 64, "pad_id": 0,
+            "model": {"url": "https://example.org/g/model_fp16.onnx", "sha256": "56" * 32, "size": 1},
+            "tokenizer": {"url": "https://example.org/g/tokenizer.json", "sha256": "78" * 32, "size": 1}}
+GLYPHS = np.eye(3, 5)
+
+
+def _export_glyph(path, fit, spec=GLY_SPEC, glyphs=GLYPHS):
+    return bundle.export_blend(path, NAMES, np.eye(3, 4), None, SPEC, spec, fit, glyphs=glyphs)
+
+
+class _Glyph:
+    def __init__(self, vec):
+        self.vec, self.calls = np.array(vec, dtype=np.float32), []
+
+    def encode(self, text):
+        self.calls.append(text)
+        return self.vec
+
+
+def test_glyph_bundle_round_trip(tmp_path):
+    (tmp_path / "docs.jsonl").write_text("a format-2 export's file")
+    m = _export_glyph(tmp_path, _fit(weight=0.4))
+    assert m["format"] == 3 and m["tag"].startswith("F1GLY-")
+    assert m["query"]["inputs"] == ["title", "parents"]          # what the agenda sends
+    assert not (tmp_path / "docs.jsonl").exists()
+    enc, glyph = _TextEncoder(), _Glyph([0.0, 0.6, 0.8, 0.0, 0.0])
+    got = bundle.load_bundle(tmp_path, encoder=enc, second=glyph).decide_task(
+        {"title": "Save money", "parents": ["Shop"]})
+    f = np.maximum(np.eye(3, 4) @ enc.encode(["Save money"])[0], np.eye(3, 4) @ enc.encode(["Shop: Save money"])[0])
+    order = np.argsort(-f)
+    want = 0.4 * bundle.zscore(np.array([0.0, 0.6, 0.8])[order]) + 0.6 * bundle.zscore(f[order])
+    assert got["top"] == [NAMES[order[i]] for i in np.argsort(-want, kind="stable")]
+    assert got["signals"]["blend_z"] == pytest.approx(want.max(), abs=1e-5)
+    assert set(got["signals"]) == {"first_z", "blend_z"}
+    assert glyph.calls == ["Shop: Save money"]
+
+
+def test_glyph_gate_abstains_before_the_tower_loads(tmp_path, monkeypatch):
+    made = []
+    monkeypatch.setattr(bundle, "OnnxGlyphText", lambda spec: made.append(spec) or _Glyph([1, 0, 0, 0, 0]))
+    _export_glyph(tmp_path, _fit(threshold=99.0))
+    assert bundle.load_bundle(tmp_path, encoder=_TextEncoder()).decide_task({"title": "Pay"})["icon"] is None
+    assert made == []
+    _export_glyph(tmp_path, _fit())
+    m = bundle.load_bundle(tmp_path, encoder=_TextEncoder())
+    m.decide_task({"title": "Save money"})
+    m.decide_task({"title": "Book the dentist"})
+    assert len(made) == 1
+
+
+def test_glyph_tag_covers_weight_threshold_and_glyphs_not_urls(tmp_path):
+    t1 = _export_glyph(tmp_path, _fit())["tag"]
+    moved = {**GLY_SPEC, "model": {**GLY_SPEC["model"], "url": "https://example.org/x/model_fp16.onnx"}}
+    assert _export_glyph(tmp_path, _fit(), spec=moved)["tag"] == t1
+    assert _export_glyph(tmp_path, _fit(weight=0.3))["tag"] != t1
+    assert _export_glyph(tmp_path, _fit(threshold=1.5))["tag"] != t1
+    assert _export_glyph(tmp_path, _fit(), glyphs=GLYPHS[::-1])["tag"] != t1
+
+
+def test_glyph_rows_must_match_names(tmp_path):
+    with pytest.raises(ValueError):
+        _export_glyph(tmp_path, _fit(), glyphs=np.eye(2, 5))
+    _export_glyph(tmp_path, _fit())
+    np.save(tmp_path / "glyph.npy", np.eye(2, 5))
+    with pytest.raises(ValueError):
+        bundle.load_bundle(tmp_path, encoder=_TextEncoder())
+
+
+def test_glyph_onnx_reuses_the_graph_and_ships_a_plain_tokenizer(tmp_path):
+    import json
+    run, out = tmp_path / "run", tmp_path / "out"
+    run.mkdir()
+    out.mkdir()
+    (run / "rr_meta.json").write_text(json.dumps({"run": "GLY@t", "base_model": "g/siglip", "max_len": 64}))
+    (run / "tokenizer.json").write_text(json.dumps({
+        "padding": {"pad_id": 0}, "truncation": {"max_length": 64}, "model": {"type": "BPE"},
+        "added_tokens": [{"id": 0, "content": "<pad>"}, {"id": 1, "content": "<eos>"}]}))
+    (out / "model_fp16.onnx").write_bytes(b"onnx")
+
+    def tower():
+        raise AssertionError("the graph exists: the tower must not be loaded")
+    spec = bundle.export_glyph_onnx(tower, run, out, "fp16", hf_repo="u/g", revision="abc")
+    shipped = json.loads((out / "tokenizer.json").read_text())
+    assert shipped["padding"] is None and shipped["truncation"] is None
+    assert (spec["pad_id"], spec["pad_to"], spec["max_length"], spec["lowercase"]) == (0, 64, 64, True)
+    assert spec["model"]["url"] == "https://huggingface.co/u/g/resolve/abc/model_fp16.onnx"

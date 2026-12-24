@@ -9,7 +9,7 @@
     python scripts/rerank_eval.py sweep3 [--model GLY@sb] [--with RR@mini-soft]   # does it add to the deployed blend?
     python scripts/rerank_eval.py latency --model RR@bge [--n 30] [--device cpu]
     python scripts/rerank_eval.py report                               # results/rerank/<date>.md
-    python scripts/rerank_eval.py deploy --model RR@mini-soft [--weight W] [--signal S]   # the agenda's blend + gate
+    python scripts/rerank_eval.py deploy --model GLY@sb-tkd [--weight W] [--signal S]   # the agenda's blend + gate
 
 Models (--model):
   RR@<x>, SET@<x>, PW@<x>   a trained run, imported to .cache/models/<RR-x> by f1_data.py import
@@ -605,15 +605,19 @@ def platt_gate(x: np.ndarray, y: np.ndarray, min_prob: float) -> dict:
 
 def cmd_deploy(a) -> None:
     """The blend the agenda will run: the first stage's top 20 reranked by MODEL, z-blended
-    with weight w chosen on all of dev (the held-out halves picked 0.40 / 0.35 for mini-soft,
-    `sweep`), and the gate: Platt on each candidate signal against hit@1 (judge grade >= 2,
-    gold + g1-g6), the threshold where P = --min-prob. Writes results/rerank/deploy_fit.json
+    with weight w chosen on all of dev (`sweep` has the held-out halves' choices), and the
+    gate: Platt on each candidate signal against hit@1 (judge grade >= 2, gold + g1-g6), the
+    threshold where P = --min-prob. Writes results/rerank/deploy_fit.json
     (aggregates only) and the stored ranking <model>.v2+pfuse-max~bw<w>, the reference the
     bundle is checked against."""
     from grade_unjudged import stored
     info = model_info(a.model)
-    if info["kind"] != "ce":
-        sys.exit("deploy: a cross-encoder run (RR@...) only")
+    if info["kind"] not in ("ce", "glyph"):
+        sys.exit("deploy: a cross-encoder (RR@...) or glyph-tower (GLY@...) run only")
+    # a glyph run has no ce_top: its runner has only the two stages' z-scores
+    names = [k for k in GATE_SIGNALS if info["kind"] == "ce" or k != "ce_top"]
+    if a.signal and a.signal not in names:
+        sys.exit(f"deploy: {a.model} has no gate signal {a.signal} (use one of {', '.join(names)})")
     lists = deploy_lists(a.model)
 
     def order_of(r, w):
@@ -627,7 +631,7 @@ def cmd_deploy(a) -> None:
     curve = {w: ndcg_at(w) for w in [0.0] + GRID}
     w = a.weight if a.weight is not None else max(GRID, key=curve.get)
     print("nDCG@5 by weight: " + " ".join(f"{k}:{v:.4f}" for k, v in curve.items()), file=sys.stderr)
-    out, per, sig, y = [], {}, {k: [] for k in GATE_SIGNALS}, []
+    out, per, sig, y = [], {}, {k: [] for k in names}, []
     for r in lists:
         s, order = order_of(r, w)
         top = [r["top"][i] for i in order]
@@ -635,6 +639,7 @@ def cmd_deploy(a) -> None:
         per[f"{r['dataset']}/{r['task_id']}"] = m
         y.append(m["hit1_served"])
         vals = {"blend_z": float(s[order[0]]), "first_z": float(r["first_z"]), "ce_top": float(r["ce"].max())}
+        vals = {k: vals[k] for k in names}
         for k, v in vals.items():
             sig[k].append(v)
         out.append({"task_id": r["task_id"], "dataset": r["dataset"], "top": top[:10],

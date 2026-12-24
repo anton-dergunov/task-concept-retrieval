@@ -5,6 +5,7 @@
         [--precision fp16|fp32|int8] [--min-prob 0.2] [--hf-repo USER/NAME] [--revision REV]
     python scripts/export_bundle.py --method F1 --run all-large-para-all3k-vkd2 --rerank RR@mini-soft
         --out DIR [--check] [--check-n 1000] [--rerank-precision fp16|fp32] [--rerank-revision REV]
+    python scripts/export_bundle.py --method F1 --run all-large-para-all3k-vkd2 --rerank GLY@sb-tkd ...
 
 DIR is typically agentic-org-planner's `icons/task-matcher/`. With --check, the
 exported bundle is compared with the in-repo method on the Realistic tasks: top-1
@@ -30,6 +31,10 @@ this run and reranker). The cross-encoder is exported to ONNX in `.cache/onnx/RR
 upload as --rerank-repo). --check compares the ONNX cross-encoder with the PyTorch pair
 scores on 200 dev tasks, then the bundle with the stored reference ranking
 `<rerank>.v2+pfuse-max~bw<w>` on a fixed subset of --check-n dev tasks.
+
+F1 + a glyph tower (--rerank GLY@<x>; format 3, docs/deployment.md "Format 3"): the same,
+with the run's text tower in `.cache/onnx/GLY-<x>/` and its fixed glyph vectors in the
+bundle. --check compares the ONNX tower's scores with the cached PyTorch ones on all of dev.
 """
 
 from __future__ import annotations
@@ -60,6 +65,7 @@ RUNNER_CACHE = Path.home() / ".cache" / "ps-task-icons"     # the agenda runner'
 HF_USER = "AntonDergunov"
 BLEND_ENCODER_REPO = f"{HF_USER}/task-icon-encoder-e5-large-v2"     # format 2 (author, 2026-12-19)
 RERANK_REPO = f"{HF_USER}/task-icon-reranker-mminilm"
+GLYPH_REPO = f"{HF_USER}/task-icon-glyph-text-siglip2-base"         # format 3
 
 
 def _git_rev() -> str:
@@ -241,12 +247,43 @@ def export_f1_bundle(args) -> dict:
                             source=f"task-concept-retrieval@{_git_rev()}")
 
 
-# --- F1 + a cross-encoder (format 2) -----------------------------------------------------
+# --- F1 + a second stage (format 2: cross-encoder, format 3: glyph tower) -----------------------------------------------------
 
 def _rerank_eval():
     sys.path.insert(0, str(config.ROOT / "scripts"))
     import rerank_eval
     return rerank_eval
+
+
+def glyph_tower(model: str):
+    """The text side of glyph run MODEL as one torch module: input_ids -> the vector in the
+    glyph space, before normalization. Loaded by GlyphScorer, so with training's weights."""
+    import torch
+
+    sc = _rerank_eval().Reranker(model, "cpu", 4).scorer
+    if sc.tower != "siglip" or sc.li:
+        sys.exit(f"{model}: only a SigLIP text tower without patches (--li) can be exported")
+
+    class _Tower(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.text = sc.text
+            self.proj = sc.extra["proj"] if "proj" in sc.extra else torch.nn.Identity()
+
+        def forward(self, input_ids):
+            return self.proj(self.text(input_ids=input_ids).pooler_output)
+
+    return _Tower().eval()
+
+
+def glyph_matrix(path: Path, names: list) -> np.ndarray:
+    """Glyph run PATH's fixed glyph vectors in NAMES order; every icon must have one."""
+    with np.load(path / "glyph_vectors.npz") as z:
+        at = {str(n): i for i, n in enumerate(z["names"])}
+        missing = [n for n in names if n not in at]
+        if missing:
+            sys.exit(f"{path}: no glyph vector for {len(missing)} icons ({', '.join(missing[:5])})")
+        return z["matrix"][[at[n] for n in names]].astype(np.float32)
 
 
 def export_blend_bundle(args) -> dict:
@@ -268,10 +305,17 @@ def export_blend_bundle(args) -> dict:
                                  revision=args.revision)
     print(f"ONNX encoder in {onnx_dir} ({spec['model']['size'] / 1e6:.0f} MB, {time.time() - t0:.0f} s)")
     t0 = time.time()
-    rr_spec = bundle.export_ce_onnx(rr_path, rr_dir, args.rerank_precision, hf_repo=args.rerank_repo,
-                                    revision=args.rerank_revision,
-                                    max_length=json.loads((rr_path / "rr_meta.json").read_text())["max_len"])
-    print(f"ONNX cross-encoder in {rr_dir} ({rr_spec['model']['size'] / 1e6:.0f} MB, {time.time() - t0:.0f} s)")
+    rr_meta = json.loads((rr_path / "rr_meta.json").read_text())
+    is_glyph = rr_meta["kind"] == "glyph"
+    where = {"hf_repo": args.rerank_repo or (GLYPH_REPO if is_glyph else RERANK_REPO),
+             "revision": args.rerank_revision}
+    if is_glyph:
+        rr_spec = bundle.export_glyph_onnx(lambda: glyph_tower(args.rerank), rr_path, rr_dir,
+                                           args.rerank_precision, **where)
+    else:
+        rr_spec = bundle.export_ce_onnx(rr_path, rr_dir, args.rerank_precision, **where,
+                                        max_length=rr_meta["max_len"])
+    print(f"ONNX second stage in {rr_dir} ({rr_spec['model']['size'] / 1e6:.0f} MB, {time.time() - t0:.0f} s)")
     caches = [config.CACHE_DIR / "onnx"]
     if not args.out.resolve().is_relative_to(config.ROOT):
         caches.append(RUNNER_CACHE)
@@ -296,8 +340,9 @@ def export_blend_bundle(args) -> dict:
         mark = "  <-" if t["min_prob"] == fit["min_prob"] else ""
         print(f"  P ≥ {t['min_prob']:.1f}: {fit['signal']} ≥ {t['threshold']}  shown {t['coverage']:.1%}  "
               f"precision {t['precision']}{mark}")
-    return bundle.export_blend(args.out, names, matrix, [icon_doc(ic) for ic in icons], spec, rr_spec, fit,
-                               source=f"task-concept-retrieval@{_git_rev()}")
+    return bundle.export_blend(args.out, names, matrix, None if is_glyph else [icon_doc(ic) for ic in icons],
+                               spec, rr_spec, fit, source=f"task-concept-retrieval@{_git_rev()}",
+                               glyphs=glyph_matrix(rr_path, names) if is_glyph else None)
 
 
 def check_ce(out: Path, n: int = 200) -> None:
@@ -305,7 +350,7 @@ def check_ce(out: Path, n: int = 200) -> None:
     N dev tasks' first-stage lists: max |Δ logit|, the cross-encoder's own top-1 / top-5 order,
     and the blended top-1."""
     re_ = _rerank_eval()
-    m = bundle.BlendBundleMatcher(out)
+    m = bundle.load_bundle(out)
     fit = json.loads(re_.DEPLOY_FIT.read_text())
     rows, _ = re_.load_first(fit["first"])
     cache = re_.load_cache(fit["model"])
@@ -315,7 +360,7 @@ def check_ce(out: Path, n: int = 200) -> None:
     diff, same1, same5, sameb, lat = [], 0, 0, 0, []
     for r in sample:
         t0 = time.perf_counter()
-        got = m.cross_encoder.score(r["parent"] or r["title"], [m.docs[at[c]] for c in r["top"]])
+        got = m.second_scores(r["parent"] or r["title"], [at[c] for c in r["top"]])
         lat.append((time.perf_counter() - t0) * 1000)
         ref = np.array([cache[r["task_id"]][c] for c in r["top"]])
         diff.append(float(np.abs(got - ref).max()))
@@ -331,13 +376,55 @@ def check_ce(out: Path, n: int = 200) -> None:
     print(f"  latency per task (its {fit['k']} pairs in one batch) p50 {statistics.median(lat):.0f} ms")
 
 
+def check_glyph(out: Path, n: int = 0) -> None:
+    """The ONNX glyph tower against the PyTorch pair scores (rerank_eval.py's cache, MPS) on
+    N dev tasks' first-stage lists (0: all of dev): max |Δ cos|, its own and the blended
+    top-1, and silver with the ONNX scores in the blend."""
+    from tcr.finetune import MODELS_DIR
+    re_ = _rerank_eval()
+    fit = json.loads(re_.DEPLOY_FIT.read_text())
+    m = bundle.load_bundle(out, encoder=object())      # the first stage's encoder is not used here
+    rows, _ = re_.load_first(fit["first"])
+    rows = re_.subset(rows, n) if n else rows
+    _, golds = re_.dev_tasks()
+    cache = re_.load_cache(fit["model"])
+    # the cached scores carry the learnt temperature
+    scale = math.exp(json.loads((MODELS_DIR / fit["model"].replace("@", "-") / "glyph.json").read_text())["logit_scale"])
+    at = {nm: i for i, nm in enumerate(m.names)}
+    w = m.manifest["rerank"]["weight"]
+    diff, lat, same1, sameb, quality = [], [], 0, 0, {"ONNX": [], "PyTorch": []}
+    for r in rows:
+        icons = [at[c] for c in r["top"]]
+        t0 = time.perf_counter()
+        got = m.second_scores(r["parent"] or r["title"], icons)
+        lat.append((time.perf_counter() - t0) * 1000)
+        ref = np.array([cache[r["task_id"]][c] for c in r["top"]]) / scale
+        diff.append(float(np.abs(got - ref).max()))
+        same1 += int(np.argmax(got) == np.argmax(ref))
+        f, best = np.array(r["fused"]), []
+        for side, x in (("ONNX", got), ("PyTorch", ref)):
+            order = np.argsort(-re_.blend(x, f, w), kind="stable")
+            best.append(order[0])
+            mm = silver.task_metrics(golds[r["dataset"]][r["task_id"]], [r["top"][i] for i in order])
+            quality[side].append((mm["ndcg5"], mm["hit1"]))
+        sameb += int(best[0] == best[1])
+    k = len(rows)
+    print(f"\nglyph tower ONNX vs PyTorch (MPS) on {k} dev tasks' top {fit['k']}:")
+    print(f"  max |Δ cos| median {statistics.median(diff):.5f}, max {max(diff):.5f}")
+    print(f"  same tower top-1 {same1 / k:.2%}, same blended top-1 {sameb / k:.2%}")
+    for side, q in quality.items():
+        q = np.array(q)
+        print(f"  silver, blended, {side:8s} nDCG@5 {q[:, 0].mean():.4f}  hit@1 {q[:, 1].mean():.4f}")
+    print(f"  latency per task p50 {statistics.median(lat):.0f} ms, p95 {sorted(lat)[int(0.95 * (k - 1))]:.0f} ms")
+
+
 def check_blend(out: Path, n: int = 1000) -> None:
     """The bundle (ONNX, as the agenda runs it) against the stored PyTorch reference
     `<rerank>.v2+pfuse-max~bw<w>` on a fixed subset of N dev tasks (all with N = 0)."""
     from grade_unjudged import stored as stored_label
     re_ = _rerank_eval()
     fit = json.loads(re_.DEPLOY_FIT.read_text())
-    m = bundle.BlendBundleMatcher(out)
+    m = bundle.load_bundle(out)
     label = f"{fit['model']}.v2+pfuse-max~bw{fit['weight']}"
     first_rows, _ = re_.load_first(fit["first"])
     want = {(r["dataset"], r["task_id"]) for r in (re_.subset(first_rows, n) if n else first_rows)}
@@ -377,7 +464,7 @@ def check_blend(out: Path, n: int = 1000) -> None:
         q_ = np.array(quality[side])
         print(f"  silver {lab:17s} nDCG@5 {q_[:, 0].mean():.4f}  hit@1 {q_[:, 1].mean():.4f}")
     print(f"  latency per task p50 {statistics.median(lat):.0f} ms, p95 {sorted(lat)[int(0.95 * (k - 1))]:.0f} ms "
-          f"(cross-encoder loaded {m.ce_loads}x)")
+          f"(second stage loaded {m.second_loads}x)")
     for ds, tid, a, b in diffs[:10]:      # ids and icon names only: dev text may be private
         print(f"    {ds}/{tid}: {a} -> {b}")
 
@@ -399,13 +486,17 @@ def main(argv=None) -> None:
     ap.add_argument("--hf-repo", default=None,
                     help=f"Hugging Face repo the encoder is uploaded to (default {HF_USER}/task-icon-encoder-e5-<size>-interim)")
     ap.add_argument("--revision", default="main", help="the repo revision the manifest's URLs pin")
-    ap.add_argument("--rerank", default=None, help="F1 + this cross-encoder run (RR@<x>): a format-2 bundle")
+    ap.add_argument("--rerank", default=None, help="F1 + this run over its top k: a cross-encoder (RR@<x>, format 2) or a "
+                         "glyph tower (GLY@<x>, format 3)")
     ap.add_argument("--rerank-precision", default="fp16", choices=["fp16", "fp32"])
-    ap.add_argument("--rerank-repo", default=RERANK_REPO)
+    ap.add_argument("--rerank-repo", default=None,
+                    help=f"Hugging Face repo of the second stage (default {RERANK_REPO}, a glyph tower: {GLYPH_REPO})")
     ap.add_argument("--rerank-revision", default="main")
     ap.add_argument("--check-n", type=int, default=1000,
                     help="--rerank --check: dev tasks in the fixed subset (0: all of dev)")
-    ap.add_argument("--check-only", action="store_true", help="run --check on the bundle in --out, no export")
+    ap.add_argument("--check-only", nargs="?", const="all", choices=["all", "second", "bundle"],
+                    help="run --check on the bundle in --out, no export; `second` (the second stage alone) "
+                         "and `bundle` (the whole) are separate processes' work when memory is short")
     args = ap.parse_args(argv)
 
     if args.rerank:
@@ -416,8 +507,11 @@ def main(argv=None) -> None:
             size = sum(p.stat().st_size for p in args.out.iterdir()) / 1e6
             print(f"wrote {args.out} ({manifest['tag']}, {size:.1f} MB)")
         if args.check or args.check_only:
-            check_ce(args.out)
-            check_blend(args.out, args.check_n)
+            part = args.check_only or "all"
+            if part != "bundle":
+                (check_glyph if args.rerank.startswith("GLY") else check_ce)(args.out)
+            if part != "second":
+                check_blend(args.out, args.check_n)
         return
     if args.method == "F1":
         if not args.run:

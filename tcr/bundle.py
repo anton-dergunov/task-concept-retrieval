@@ -15,6 +15,9 @@ A *bundle* is everything that runner needs, precomputed here:
                  per-(term, icon) weight does not depend on the query, so a
                  query's raw score is the sum of the rows of its tokens
 
+Formats 2 and 3 add a second stage over the first one's top k: icon descriptions for a
+cross-encoder (docs.jsonl) or glyph vectors for a text tower (glyph.npy); see their sections.
+
 The icon side is encoded with the *same* ONNX encoder the runner uses, so both
 sides share one vector space. `BundleMatcher` scores through the same
 `HybridMatcher` code as M3, so the deployed artifact can be compared with M3
@@ -488,6 +491,16 @@ def place_in_cache(spec: dict, path: Path, cache_dir: Path) -> Path:
 
 BLEND_FORMAT = 2
 
+# --- Format 3: the same, with a glyph tower as the second stage -----------------------
+#
+# docs/deployment.md "Format 3". Everything but the second stage is format 2's. Here one
+# text vector is compared with a fixed vector per glyph (`glyph.npy`), so a task costs one
+# short text instead of k (query, document) pairs. The tower is SigLIP 2's: its text is
+# lowercased, padded to exactly `pad_to` tokens, and it takes no attention mask, the
+# opposite of the e5 encoder's rule. Its vector is L2-normalized outside the graph.
+
+GLYPH_FORMAT = 3
+
 
 def _ce_to_onnx(model_path: Path, out: Path) -> list:
     """A sequence-classification checkpoint as fp32 ONNX: (input_ids, attention_mask
@@ -550,29 +563,79 @@ def export_ce_onnx(model_path: Path, out_dir: Path, precision: str = "fp16", hf_
     }
 
 
-def export_blend(out_dir: Path, names: Sequence[str], matrix: np.ndarray, docs: Sequence[str],
-                 encoder_spec: dict, rerank_spec: dict, fit: dict, source: str = "") -> dict:
-    """Write a format-2 bundle: the first stage's icon matrix (fp16) and a zero prior, the
-    cross-encoder's icon documents (`docs.jsonl`, one {"name", "doc"} per line in
-    names.txt order), and the manifest with the blend weight and the gate from FIT
-    (rerank_eval.py deploy's deploy_fit.json)."""
-    if len(docs) != len(names):
-        raise ValueError("one document per icon")
+def export_glyph_onnx(tower, model_path: Path, out_dir: Path, precision: str = "fp16", hf_repo: str = "",
+                      revision: str = "main") -> dict:
+    """Export the text side of glyph run MODEL_PATH (a GLY@ run with SigLIP's text tower) as
+    `model_<precision>.onnx` + `tokenizer.json` in OUT_DIR (the folder uploaded to Hugging
+    Face as HF_REPO). TOWER() returns the torch module input_ids -> the vector in the glyph
+    space, not normalized; it is called only when the graph has to be built. Returns the
+    manifest's rerank model spec (without the bundle's own settings)."""
+    if precision not in F1_PRECISIONS:
+        raise ValueError(f"precision must be one of {F1_PRECISIONS}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = json.loads((model_path / "rr_meta.json").read_text())
+    length = int(meta["max_len"])
+    target = out_dir / f"model_{precision}.onnx"
+
+    def build(fp32: Path) -> None:
+        import torch
+        fp32.parent.mkdir(parents=True, exist_ok=True)
+        with torch.inference_mode():
+            torch.onnx.export(tower(), (torch.ones((2, length), dtype=torch.int64),), str(fp32),
+                              input_names=["input_ids"], output_names=["text_vector"],
+                              dynamic_axes={"input_ids": {0: "batch"}, "text_vector": {0: "batch"}},
+                              opset_version=17, dynamo=False)
+    _onnx_at_precision(build, out_dir, target, precision)
+    tok = json.loads((model_path / "tokenizer.json").read_text(encoding="utf-8"))
+    pad = next(t["id"] for t in tok["added_tokens"] if t["content"] == "<pad>")
+    tok["padding"] = tok["truncation"] = None
+    (out_dir / "tokenizer.json").write_text(json.dumps(tok, ensure_ascii=False), encoding="utf-8")
+
+    def url(name: str) -> str:
+        return HF_RESOLVE.format(repo=hf_repo, revision=revision, file=name) if hf_repo else ""
+    return {
+        "name": f"{meta['run']} (fine-tuned {meta['base_model']} text tower, ONNX {precision})",
+        "model": _file_spec(target, url(target.name)),
+        "tokenizer": _file_spec(out_dir / "tokenizer.json", url("tokenizer.json")),
+        "lowercase": True,
+        "max_length": length,
+        "pad_to": length,
+        "pad_id": pad,
+    }
+
+
+def export_blend(out_dir: Path, names: Sequence[str], matrix: np.ndarray, docs: Optional[Sequence[str]],
+                 encoder_spec: dict, rerank_spec: dict, fit: dict, source: str = "",
+                 glyphs: Optional[np.ndarray] = None) -> dict:
+    """Write a format-2 or format-3 bundle: the first stage's icon matrix (fp16) and a zero
+    prior, the second stage's icon side, and the manifest with the blend weight and the gate
+    from FIT (rerank_eval.py deploy's deploy_fit.json). The icon side is DOCS for a
+    cross-encoder (format 2: `docs.jsonl`, one {"name", "doc"} per line), or GLYPHS for a
+    glyph tower (format 3: `glyph.npy`, L2-normalized rows, fp16), in names.txt order."""
+    if (docs is None) == (glyphs is None):
+        raise ValueError("give either docs (format 2) or glyphs (format 3)")
+    if len(docs if glyphs is None else glyphs) != len(names):
+        raise ValueError("one document or glyph vector per icon")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "names.txt").write_text("\n".join(names) + "\n", encoding="utf-8")
     np.save(out_dir / "dense.npy", np.asarray(matrix, dtype=np.float16))
     np.save(out_dir / "prior.npy", np.zeros(len(names), dtype=np.float32))
-    with open(out_dir / "docs.jsonl", "w", encoding="utf-8") as f:
-        for n, d in zip(names, docs):
-            f.write(json.dumps({"name": n, "doc": d}, ensure_ascii=False) + "\n")
-    if (out_dir / "bm25.npz").exists():
-        (out_dir / "bm25.npz").unlink()
-    files = ["names.txt", "dense.npy", "prior.npy", "docs.jsonl"]
+    if glyphs is None:
+        with open(out_dir / "docs.jsonl", "w", encoding="utf-8") as f:
+            for n, d in zip(names, docs):
+                f.write(json.dumps({"name": n, "doc": d}, ensure_ascii=False) + "\n")
+        icon_side, stale = {"docs": "docs.jsonl"}, ("bm25.npz", "glyph.npy")
+    else:
+        np.save(out_dir / "glyph.npy", np.asarray(glyphs, dtype=np.float16))
+        icon_side, stale = {"glyphs": "glyph.npy"}, ("bm25.npz", "docs.jsonl")
+    for name in stale:                          # another format's file, from an earlier export
+        (out_dir / name).unlink(missing_ok=True)
+    files = ["names.txt", "dense.npy", "prior.npy", *icon_side.values()]
     g = fit["gates"][fit["signal"]]
     row = next(t for t in g["table"] if t["min_prob"] == fit["min_prob"])
     manifest = {
-        "format": BLEND_FORMAT,
-        "method": "F1+RR",
+        "format": BLEND_FORMAT if glyphs is None else GLYPH_FORMAT,
+        "method": "F1+RR" if glyphs is None else "F1+GLY",
         "source": source,
         "descriptions": "v2",
         "icons": "names.txt",
@@ -581,7 +644,7 @@ def export_blend(out_dir: Path, names: Sequence[str], matrix: np.ndarray, docs: 
         "query": {"inputs": ["title", "parents"], "views": ["title", "parent"], "fuse": "max",
                   "normalize": "org-plain", "body_chars": 400},
         "dense": {"matrix": "dense.npy", "prior": "prior.npy"},
-        "rerank": {**rerank_spec, "docs": "docs.jsonl", "k": int(fit["k"]), "query_view": "parent",
+        "rerank": {**rerank_spec, **icon_side, "k": int(fit["k"]), "query_view": "parent",
                    "weight": float(fit["weight"])},
         "bm25": None,
         "gate": {"signal": fit["signal"],
@@ -589,7 +652,7 @@ def export_blend(out_dir: Path, names: Sequence[str], matrix: np.ndarray, docs: 
         "gate_fit": {"min_prob": fit["min_prob"], "fitted_on": fit["fitted_on"], "platt": g["platt"],
                      "coverage": row["coverage"], "precision": row["precision"]},
     }
-    manifest = {"tag": _tag(out_dir, files, manifest, "F1RR"), **manifest}
+    manifest = {"tag": _tag(out_dir, files, manifest, "F1RR" if glyphs is None else "F1GLY"), **manifest}
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
 
@@ -693,6 +756,32 @@ class OnnxCrossEncoder:
         return self.session.run(None, feeds)[0].reshape(-1).astype(np.float32)
 
 
+class OnnxGlyphText:
+    """Task text -> one L2-normalized vector in the glyph space: lowercased, cut and padded
+    to exactly `pad_to` tokens, no attention mask (as SigLIP was trained), the ONNX graph."""
+
+    def __init__(self, spec: dict, cache_dir: Optional[Path] = None):
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        cache_dir = cache_dir or (config.CACHE_DIR / "onnx")
+        self.lower = spec["lowercase"]
+        self.tokenizer = Tokenizer.from_file(str(fetch(spec["tokenizer"], cache_dir)))
+        self.tokenizer.enable_truncation(spec["max_length"])
+        self.tokenizer.enable_padding(length=spec["pad_to"], pad_id=spec["pad_id"],
+                                      pad_token=self.tokenizer.id_to_token(spec["pad_id"]))
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 3
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        self.session = ort.InferenceSession(str(fetch(spec["model"], cache_dir)), opts,
+                                            providers=["CPUExecutionProvider"])
+
+    def encode(self, text: str) -> np.ndarray:
+        ids = self.tokenizer.encode(text.lower() if self.lower else text).ids
+        v = self.session.run(None, {"input_ids": np.array([ids], dtype=np.int64)})[0][0]
+        return v / max(float(np.linalg.norm(v)), 1e-12)
+
+
 def views(task: dict, query_spec: dict) -> Tuple[str, Optional[str]]:
     """Format 2's query views: the title, and "parent: title" when the task has a
     nearest parent (None otherwise; the first stage then uses the title view twice)."""
@@ -703,36 +792,50 @@ def views(task: dict, query_spec: dict) -> Tuple[str, Optional[str]]:
 
 
 class BlendBundleMatcher:
-    """Score with a format-2 bundle, exactly as the agenda's runner does.
+    """Score with a format-2 bundle, exactly as the agenda's runner does. Format 3 changes
+    only the second stage (`GlyphBundleMatcher`).
 
     `decide_task(task)` -> {"icon": name or None, "top": the k names in the shown order
     (blended; the first stage's order when the gate stopped before the cross-encoder),
     "signal": the gate's signal, "signals": every signal computed}."""
 
-    def __init__(self, bundle_dir: Path, encoder=None, cross_encoder=None):
+    FORMAT = BLEND_FORMAT
+
+    def __init__(self, bundle_dir: Path, encoder=None, second=None):
         bundle_dir = Path(bundle_dir)
         m = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
-        if m.get("format") != BLEND_FORMAT:
-            raise ValueError(f"{bundle_dir}: not a format-{BLEND_FORMAT} bundle")
+        if m.get("format") != self.FORMAT:
+            raise ValueError(f"{bundle_dir}: not a format-{self.FORMAT} bundle")
         self.manifest = m
         self.names = (bundle_dir / m["icons"]).read_text(encoding="utf-8").split()
         self.dense = np.load(bundle_dir / m["dense"]["matrix"]).astype(np.float32)
         self.prior = np.load(bundle_dir / m["dense"]["prior"]).astype(np.float32)
+        self._load_icon_side(bundle_dir)
+        self.encoder = encoder or OnnxEncoder({**ENCODER, **m["encoder"]})
+        self._second = second
+        self.second_loads = 0
+
+    def _load_icon_side(self, bundle_dir: Path) -> None:
         rows = [json.loads(x) for x in
-                (bundle_dir / m["rerank"]["docs"]).read_text(encoding="utf-8").splitlines() if x]
+                (bundle_dir / self.manifest["rerank"]["docs"]).read_text(encoding="utf-8").splitlines() if x]
         if [r["name"] for r in rows] != self.names:
             raise ValueError("docs.jsonl is not in names.txt order")
         self.docs = [r["doc"] for r in rows]
-        self.encoder = encoder or OnnxEncoder({**ENCODER, **m["encoder"]})
-        self._ce = cross_encoder
-        self.ce_loads = 0
+
+    def _open_second(self):
+        return OnnxCrossEncoder(self.manifest["rerank"])
 
     @property
-    def cross_encoder(self):
-        if self._ce is None:
-            self._ce = OnnxCrossEncoder(self.manifest["rerank"])
-            self.ce_loads += 1
-        return self._ce
+    def second(self):
+        """The second stage's model, loaded when a task first needs it."""
+        if self._second is None:
+            self._second = self._open_second()
+            self.second_loads += 1
+        return self._second
+
+    def second_scores(self, query: str, icons: Sequence[int]) -> np.ndarray:
+        """The second stage's score of each icon (row indices) for QUERY."""
+        return self.second.score(query, [self.docs[i] for i in icons])
 
     def first_stage(self, title: str, parent: Optional[str]) -> np.ndarray:
         prefix = self.manifest["encoder"]["query_prefix"]
@@ -756,18 +859,42 @@ class BlendBundleMatcher:
             return {"icon": None, "top": [self.names[i] for i in top], "signal": sig["first_z"],
                     "signals": sig}
         query = parent if (parent is not None and rr["query_view"] == "parent") else title
-        ce = self.cross_encoder.score(query, [self.docs[i] for i in top])
+        ce = self.second_scores(query, top)
         w = rr["weight"]
         s = w * zscore(ce) + (1 - w) * zscore(f[top])
         order = np.argsort(-s, kind="stable")
-        sig.update({"blend_z": float(s[order[0]]), "ce_top": float(ce.max())})
+        sig["blend_z"] = float(s[order[0]])
+        if self.FORMAT == BLEND_FORMAT:
+            sig["ce_top"] = float(ce.max())
         shown = sig[gate["signal"]] >= gate["threshold"]
         names = [self.names[top[i]] for i in order]
         return {"icon": names[0] if shown else None, "top": names, "signal": sig[gate["signal"]],
-                "signals": sig, "ce": [float(ce[i]) for i in order]}
+                "signals": sig, "second": [float(ce[i]) for i in order]}
+
+
+class GlyphBundleMatcher(BlendBundleMatcher):
+    """Score with a format-3 bundle: the second stage is cos(task text, glyph)."""
+
+    FORMAT = GLYPH_FORMAT
+
+    def _load_icon_side(self, bundle_dir: Path) -> None:
+        self.glyphs = np.load(bundle_dir / self.manifest["rerank"]["glyphs"]).astype(np.float32)
+        if len(self.glyphs) != len(self.names):
+            raise ValueError("glyph.npy does not have one row per icon")
+
+    def _open_second(self):
+        return OnnxGlyphText(self.manifest["rerank"])
+
+    def second_scores(self, query: str, icons: Sequence[int]) -> np.ndarray:
+        return self.glyphs[icons] @ self.second.encode(query)
+
+
+MATCHERS = {BUNDLE_FORMAT: BundleMatcher, BLEND_FORMAT: BlendBundleMatcher, GLYPH_FORMAT: GlyphBundleMatcher}
 
 
 def load_bundle(bundle_dir: Path, **kw):
-    """The matcher for a bundle of either format."""
-    m = json.loads((Path(bundle_dir) / "manifest.json").read_text(encoding="utf-8"))
-    return BlendBundleMatcher(bundle_dir, **kw) if m.get("format") == BLEND_FORMAT else BundleMatcher(bundle_dir, **kw)
+    """The matcher for a bundle of any format."""
+    fmt = json.loads((Path(bundle_dir) / "manifest.json").read_text(encoding="utf-8")).get("format", 1)
+    if fmt not in MATCHERS:
+        raise ValueError(f"{bundle_dir}: bundle format {fmt} is not supported")
+    return MATCHERS[fmt](bundle_dir, **kw)
